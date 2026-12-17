@@ -1,0 +1,622 @@
+/*
+ * bfconfig_test_driver.c — Host C test suite for bfconfig:
+ *   1. MSP v1 framing, bounds, corrupted packets, resync, timeout & stale frame handling
+ *   2. Armed-state safety barrier (MSP_STATUS_EX and MSP_STATUS fallback)
+ *   3. End-to-end read -> modify -> SET -> EEPROM_WRITE -> reboot persistence (VTX, Rates, PID)
+ *   4. Cable disconnect detection & automatic reconnect recovery over real PTY
+ *   5. 5-way joystick UI state machine & confirmation dialogs
+ *   6. Real tg_ui font-metric zero-overlap & bounds verification across all tabs & states
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "../msp.h"
+#include "../ui.h"
+#include "mock_fc.h"
+#include "tg_ui.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+/* ---- 1. Pure MSP v1 framing, bounds & corruption tests ------------------- */
+
+static void test_msp_parser_valid_and_bounds(void) {
+    uint8_t buf[MSP_FRAME_MAX];
+
+    /* 0-byte payload frame */
+    int n = msp_encode_frame(MSP_DIR_REQUEST, MSP_API_VERSION, NULL, 0, buf, sizeof buf);
+    CHECK(n == 6);
+    CHECK(buf[0] == '$' && buf[1] == 'M' && buf[2] == '<' && buf[3] == 0 && buf[4] == MSP_API_VERSION && buf[5] == MSP_API_VERSION);
+
+    /* Buffer too small rejected */
+    CHECK(msp_encode_frame(MSP_DIR_REQUEST, MSP_API_VERSION, NULL, 0, buf, 5) == MSP_ERR_ARGS);
+    /* Invalid direction rejected */
+    CHECK(msp_encode_frame('?', MSP_API_VERSION, NULL, 0, buf, sizeof buf) == MSP_ERR_ARGS);
+    /* NULL payload with len > 0 rejected */
+    CHECK(msp_encode_frame(MSP_DIR_REQUEST, MSP_SET_PID, NULL, 9, buf, sizeof buf) == MSP_ERR_ARGS);
+
+    /* Maximum 255-byte payload encode & parse roundtrip */
+    uint8_t big[MSP_MAX_PAYLOAD];
+    for (int i = 0; i < MSP_MAX_PAYLOAD; i++) big[i] = (uint8_t)((i * 37 + 13) & 0xff);
+    n = msp_encode_frame(MSP_DIR_RESPONSE, 99, big, MSP_MAX_PAYLOAD, buf, sizeof buf);
+    CHECK(n == MSP_FRAME_MAX);
+
+    msp_parser p;
+    msp_frame out;
+    msp_parser_init(&p);
+    int got = 0;
+    for (int i = 0; i < n; i++) {
+        int r = msp_parser_feed(&p, buf[i], &out);
+        if (i < n - 1) CHECK(r == MSP_PARSE_NEED_MORE);
+        else { CHECK(r == MSP_PARSE_FRAME); got = 1; }
+    }
+    CHECK(got == 1);
+    CHECK(out.dir == MSP_DIR_RESPONSE && out.cmd == 99 && out.len == MSP_MAX_PAYLOAD);
+    CHECK(memcmp(out.payload, big, MSP_MAX_PAYLOAD) == 0);
+
+    /* Malformed short payload decoders reject cleanly */
+    msp_fc_info info;
+    msp_status_info st;
+    msp_analog_info an;
+    msp_vtx_config vtx;
+    msp_rc_tuning rc;
+    msp_pid_config pid;
+    uint8_t tiny[4] = { 1, 2, 3, 4 };
+    CHECK(msp_decode_api_version(tiny, 2, &info) == MSP_ERR_PROTO);
+    CHECK(msp_decode_fc_variant(tiny, 3, &info) == MSP_ERR_PROTO);
+    CHECK(msp_decode_fc_version(tiny, 2, &info) == MSP_ERR_PROTO);
+    CHECK(msp_decode_board_info(tiny, 3, &info) == MSP_ERR_PROTO);
+    CHECK(msp_decode_status(MSP_STATUS_EX, tiny, 4, &st) == MSP_ERR_PROTO);
+    CHECK(msp_decode_analog(tiny, 4, &an) == MSP_ERR_PROTO);
+    CHECK(msp_decode_vtx_config(tiny, 4, &vtx) == MSP_ERR_PROTO);
+    CHECK(msp_decode_rc_tuning(tiny, 4, &rc) == MSP_ERR_PROTO);
+    CHECK(msp_decode_pid(tiny, 4, &pid) == MSP_ERR_PROTO);
+
+    /* Board info with crafted oversized target_name_len does not read out of bounds */
+    uint8_t crafted_board[10] = { 'S', '4', '0', '5', 1, 0, 2, 0, 200, 'A' };
+    memset(&info, 0, sizeof info);
+    CHECK(msp_decode_board_info(crafted_board, sizeof crafted_board, &info) == MSP_OK);
+    CHECK(strcmp(info.board_id, "S405") == 0);
+    CHECK(info.target_name[0] == 0); /* oversized target_name_len safely ignored */
+
+    /* Status with oversized extra_fm_bytes does not read out of bounds */
+    uint8_t crafted_status[18];
+    memset(crafted_status, 0, sizeof crafted_status);
+    crafted_status[6] = 1;  /* ARMED bit */
+    crafted_status[15] = 99; /* extra_fm_bytes exceeding payload */
+    CHECK(msp_decode_status(MSP_STATUS_EX, crafted_status, sizeof crafted_status, &st) == MSP_OK);
+    CHECK(st.armed == 1 && st.has_extended == 0);
+
+    printf("  [ok] msp parser valid & bounds\n");
+}
+
+static void test_msp_parser_corrupted_and_resync(void) {
+    msp_parser p;
+    msp_frame out;
+    msp_parser_init(&p);
+
+    /* Garbage + double dollar + invalid dir + valid frame */
+    uint8_t valid[MSP_FRAME_MAX];
+    uint8_t pay[3] = { 4, 5, 1 };
+    int vlen = msp_encode_frame(MSP_DIR_RESPONSE, MSP_FC_VERSION, pay, 3, valid, sizeof valid);
+    CHECK(vlen == 9);
+
+    const uint8_t noise[] = { 0x00, 0xff, '$', 'X', '$', '$', 'M', '?', '$' };
+    for (size_t i = 0; i < sizeof noise; i++) {
+        CHECK(msp_parser_feed(&p, noise[i], &out) == MSP_PARSE_NEED_MORE);
+    }
+    /* Note: last byte of noise was '$', followed by valid starting with '$' -> tests '$$' resync! */
+    int got = 0;
+    for (int i = 0; i < vlen; i++) {
+        int r = msp_parser_feed(&p, valid[i], &out);
+        if (r == MSP_PARSE_FRAME) got = 1;
+    }
+    CHECK(got == 1 && out.cmd == MSP_FC_VERSION && out.len == 3 && out.payload[0] == 4 && out.payload[1] == 5);
+
+    /* Corrupted CRC followed immediately by a valid frame starting with '$' */
+    uint8_t bad[MSP_FRAME_MAX];
+    memcpy(bad, valid, (size_t)vlen);
+    bad[vlen - 1] ^= 0x01;
+    int bad_seen = 0;
+    for (int i = 0; i < vlen; i++) {
+        int r = msp_parser_feed(&p, bad[i], &out);
+        if (r == MSP_PARSE_BAD_CRC) bad_seen = 1;
+    }
+    CHECK(bad_seen == 1);
+
+    /* Now feed a valid frame directly after bad CRC */
+    got = 0;
+    for (int i = 0; i < vlen; i++) {
+        if (msp_parser_feed(&p, valid[i], &out) == MSP_PARSE_FRAME) got = 1;
+    }
+    CHECK(got == 1 && out.cmd == MSP_FC_VERSION);
+
+    /* Live transport test over socketpair with fault injections */
+    mock_fc fc;
+    mock_fc_init(&fc);
+    int cfd = -1;
+    CHECK(mock_fc_start_socketpair(&fc, &cfd) == 0);
+
+    msp_conn conn;
+    msp_conn_init(&conn);
+    conn.timeout_ms = 200;
+    CHECK(msp_conn_attach_fd(&conn, cfd, "socketpair") == MSP_OK);
+
+    /* Inject garbage + bad CRC + wrong-cmd frame ahead of real response */
+    pthread_mutex_lock(&fc.mu);
+    fc.inject_garbage_once = 1;
+    fc.inject_bad_crc_once = 1;
+    fc.inject_wrong_cmd_once = 1;
+    pthread_mutex_unlock(&fc.mu);
+
+    msp_analog_info an;
+    CHECK(msp_get_analog(&conn, &an) == MSP_OK);
+    CHECK(an.vbat_cv == 1624);
+    CHECK(conn.crc_errors >= 1);
+    CHECK(conn.unexpected_frames >= 1);
+
+    /* Inject truncated frame -> must time out cleanly without hanging */
+    pthread_mutex_lock(&fc.mu);
+    fc.inject_truncated_once = 1;
+    pthread_mutex_unlock(&fc.mu);
+    conn.timeout_ms = 80;
+    CHECK(msp_get_analog(&conn, &an) == MSP_ERR_TIMEOUT);
+    CHECK(conn.consec_timeouts == 1);
+
+    /* Next normal request succeeds and resets consec_timeouts */
+    conn.timeout_ms = 250;
+    CHECK(msp_get_analog(&conn, &an) == MSP_OK);
+    CHECK(conn.consec_timeouts == 0);
+
+    msp_conn_close(&conn);
+    mock_fc_stop(&fc);
+    printf("  [ok] msp corrupted packets, resync, stale skip & timeout\n");
+}
+
+/* ---- 2. Armed safety barrier tests --------------------------------------- */
+
+static void test_armed_barrier_blocks_all_writes(void) {
+    mock_fc fc;
+    mock_fc_init(&fc);
+    mock_fc_set_armed(&fc, 1);
+    int cfd = -1;
+    CHECK(mock_fc_start_socketpair(&fc, &cfd) == 0);
+
+    msp_conn conn;
+    msp_conn_init(&conn);
+    CHECK(msp_conn_attach_fd(&conn, cfd, "socketpair-armed") == MSP_OK);
+
+    /* Reads MUST still work while armed */
+    msp_fc_info info;
+    msp_status_info st;
+    msp_vtx_config vtx;
+    msp_rc_tuning rct;
+    msp_pid_config pid;
+    CHECK(msp_get_fc_info(&conn, &info) == MSP_OK);
+    CHECK(msp_get_status(&conn, &st) == MSP_OK && st.armed == 1);
+    CHECK(msp_get_vtx_config(&conn, &vtx) == MSP_OK);
+    CHECK(msp_get_rc_tuning(&conn, &rct) == MSP_OK);
+    CHECK(msp_get_pid(&conn, &pid) == MSP_OK);
+
+    /* Every single write/reboot/DFU command MUST be blocked with MSP_ERR_ARMED */
+    vtx.band = 1; vtx.channel = 2;
+    CHECK(msp_set_vtx_config(&conn, &vtx) == MSP_ERR_ARMED);
+    rct.rc_rate[0] = 150;
+    CHECK(msp_set_rc_tuning(&conn, &rct) == MSP_ERR_ARMED);
+    pid.p[0] = 80;
+    CHECK(msp_set_pid(&conn, &pid) == MSP_ERR_ARMED);
+    CHECK(msp_eeprom_write(&conn) == MSP_ERR_ARMED);
+    CHECK(msp_reboot(&conn, MSP_REBOOT_FIRMWARE) == MSP_ERR_ARMED);
+    CHECK(msp_reboot(&conn, MSP_REBOOT_BOOTLOADER_ROM) == MSP_ERR_ARMED);
+
+    /* Fallback path: FC rejects MSP_STATUS_EX -> client falls back to MSP_STATUS and STILL blocks! */
+    mock_fc_set_reject_status_ex(&fc, 1);
+    CHECK(msp_get_status(&conn, &st) == MSP_OK && st.armed == 1);
+    CHECK(msp_set_vtx_config(&conn, &vtx) == MSP_ERR_ARMED);
+    CHECK(msp_eeprom_write(&conn) == MSP_ERR_ARMED);
+    CHECK(msp_reboot(&conn, MSP_REBOOT_BOOTLOADER_ROM) == MSP_ERR_ARMED);
+
+    /* Verify ZERO mutating packets ever hit the wire! */
+    pthread_mutex_lock(&fc.mu);
+    CHECK(fc.total_write_cmds == 0);
+    CHECK(fc.set_vtx_count == 0);
+    CHECK(fc.set_rc_tuning_count == 0);
+    CHECK(fc.set_pid_count == 0);
+    CHECK(fc.eeprom_write_count == 0);
+    CHECK(fc.reboot_count == 0);
+    CHECK(fc.dfu_count == 0);
+    pthread_mutex_unlock(&fc.mu);
+
+    msp_conn_close(&conn);
+    mock_fc_stop(&fc);
+    printf("  [ok] armed safety barrier blocks SET_*, EEPROM_WRITE, Reboot, DFU (EX & legacy fallback)\n");
+}
+
+/* ---- 3. Full read -> modify -> SET -> EEPROM_WRITE -> reboot cycle ------- */
+
+static void test_read_modify_set_eeprom_cycle_pty(void) {
+    mock_fc fc;
+    mock_fc_init(&fc);
+    CHECK(mock_fc_start_pty(&fc) == 0);
+    CHECK(setenv("BFCONFIG_PORT", fc.pty_path, 1) == 0);
+
+    msp_conn conn;
+    msp_conn_init(&conn);
+    CHECK(msp_conn_open_auto(&conn) == MSP_OK);
+    CHECK(strcmp(conn.port, fc.pty_path) == 0);
+
+    /* Read FC identity */
+    msp_fc_info info;
+    CHECK(msp_get_fc_info(&conn, &info) == MSP_OK);
+    CHECK(strcmp(info.variant, "BTFL") == 0);
+    CHECK(info.fc_major == 4 && info.fc_minor == 5 && info.fc_patch == 1);
+    CHECK(info.api_major == 1 && info.api_minor == 46);
+    CHECK(strcmp(info.board_id, "S405") == 0);
+    CHECK(strcmp(info.target_name, "SPEEDYBEEF405V4") == 0);
+
+    /* VTX: read -> modify -> SET -> EEPROM_WRITE */
+    msp_vtx_config vtx;
+    CHECK(msp_get_vtx_config(&conn, &vtx) == MSP_OK);
+    CHECK(vtx.band == 5 && vtx.channel == 5 && vtx.power == 3 && vtx.pit_mode == 0);
+    vtx.band = 4;    /* F (Fatshark) */
+    vtx.channel = 2; /* F2 = 5760 MHz */
+    vtx.power = 5;
+    vtx.pit_mode = 1;
+    CHECK(msp_set_vtx_config(&conn, &vtx) == MSP_OK);
+    CHECK(msp_eeprom_write(&conn) == MSP_OK);
+
+    /* Rates: read -> modify -> SET -> EEPROM_WRITE + check untouched sentinel bytes */
+    msp_rc_tuning rct;
+    CHECK(msp_get_rc_tuning(&conn, &rct) == MSP_OK);
+    CHECK(rct.rc_rate[MSP_AXIS_ROLL] == 100 && rct.super_rate[MSP_AXIS_PITCH] == 70 && rct.expo[MSP_AXIS_YAW] == 5);
+    rct.rc_rate[MSP_AXIS_ROLL] = 115;
+    rct.super_rate[MSP_AXIS_ROLL] = 75;
+    rct.expo[MSP_AXIS_ROLL] = 15;
+    rct.rc_rate[MSP_AXIS_PITCH] = 112;
+    rct.super_rate[MSP_AXIS_PITCH] = 74;
+    rct.expo[MSP_AXIS_PITCH] = 14;
+    rct.rc_rate[MSP_AXIS_YAW] = 108;
+    rct.super_rate[MSP_AXIS_YAW] = 68;
+    rct.expo[MSP_AXIS_YAW] = 12;
+    CHECK(msp_set_rc_tuning(&conn, &rct) == MSP_OK);
+    CHECK(msp_eeprom_write(&conn) == MSP_OK);
+
+    /* PID: read -> modify -> SET -> EEPROM_WRITE + check untouched sentinel bytes */
+    msp_pid_config pid;
+    CHECK(msp_get_pid(&conn, &pid) == MSP_OK);
+    CHECK(pid.p[MSP_AXIS_ROLL] == 45 && pid.i[MSP_AXIS_PITCH] == 90 && pid.d[MSP_AXIS_YAW] == 0);
+    pid.p[MSP_AXIS_ROLL] = 52;  pid.i[MSP_AXIS_ROLL] = 88;  pid.d[MSP_AXIS_ROLL] = 33;
+    pid.p[MSP_AXIS_PITCH] = 54; pid.i[MSP_AXIS_PITCH] = 92; pid.d[MSP_AXIS_PITCH] = 36;
+    pid.p[MSP_AXIS_YAW] = 48;   pid.i[MSP_AXIS_YAW] = 86;   pid.d[MSP_AXIS_YAW] = 2;
+    CHECK(msp_set_pid(&conn, &pid) == MSP_OK);
+    CHECK(msp_eeprom_write(&conn) == MSP_OK);
+
+    /* Modify VTX in RAM WITHOUT EEPROM_WRITE, then reboot: EEPROM values MUST survive, unsaved RAM change MUST revert! */
+    vtx.band = 1; vtx.channel = 8;
+    CHECK(msp_set_vtx_config(&conn, &vtx) == MSP_OK);
+    CHECK(msp_reboot(&conn, MSP_REBOOT_FIRMWARE) == MSP_OK);
+
+    msp_vtx_config vtx_after;
+    CHECK(msp_get_vtx_config(&conn, &vtx_after) == MSP_OK);
+    CHECK(vtx_after.band == 4 && vtx_after.channel == 2 && vtx_after.power == 5 && vtx_after.pit_mode == 1);
+    CHECK(vtx_after.freq_mhz == 5760);
+
+    msp_rc_tuning rc_after;
+    CHECK(msp_get_rc_tuning(&conn, &rc_after) == MSP_OK);
+    CHECK(rc_after.rc_rate[MSP_AXIS_ROLL] == 115 && rc_after.super_rate[MSP_AXIS_ROLL] == 75 && rc_after.expo[MSP_AXIS_ROLL] == 15);
+    CHECK(rc_after.rc_rate[MSP_AXIS_PITCH] == 112 && rc_after.super_rate[MSP_AXIS_PITCH] == 74 && rc_after.expo[MSP_AXIS_PITCH] == 14);
+    CHECK(rc_after.rc_rate[MSP_AXIS_YAW] == 108 && rc_after.super_rate[MSP_AXIS_YAW] == 68 && rc_after.expo[MSP_AXIS_YAW] == 12);
+    /* Verify untouched RC tuning sentinel bytes (TPA, throttle mid/expo, throttle hover) survived! */
+    CHECK(rc_after.raw[5] == 35 && rc_after.raw[6] == 50 && rc_after.raw[7] == 20 && rc_after.raw[15] == 95 && rc_after.raw[23] == 35);
+
+    msp_pid_config pid_after;
+    CHECK(msp_get_pid(&conn, &pid_after) == MSP_OK);
+    CHECK(pid_after.p[MSP_AXIS_ROLL] == 52 && pid_after.i[MSP_AXIS_ROLL] == 88 && pid_after.d[MSP_AXIS_ROLL] == 33);
+    CHECK(pid_after.p[MSP_AXIS_PITCH] == 54 && pid_after.i[MSP_AXIS_PITCH] == 92 && pid_after.d[MSP_AXIS_PITCH] == 36);
+    CHECK(pid_after.p[MSP_AXIS_YAW] == 48 && pid_after.i[MSP_AXIS_YAW] == 86 && pid_after.d[MSP_AXIS_YAW] == 2);
+    /* Verify untouched Level/Mag sentinel PID bytes survived! */
+    CHECK(pid_after.raw[21] == 50 && pid_after.raw[23] == 75 && pid_after.raw[29] == 99);
+
+    msp_conn_close(&conn);
+    mock_fc_stop(&fc);
+    unsetenv("BFCONFIG_PORT");
+    printf("  [ok] read -> modify -> SET -> EEPROM_WRITE -> reboot cycle (PTY, VTX/Rates/PID)\n");
+}
+
+/* ---- 4. Cable disconnect & reconnect recovery ---------------------------- */
+
+static void test_disconnect_and_reconnect_pty(void) {
+    mock_fc fc;
+    mock_fc_init(&fc);
+    CHECK(mock_fc_start_pty(&fc) == 0);
+    CHECK(setenv("BFCONFIG_PORT", fc.pty_path, 1) == 0);
+
+    bf_app app;
+    bf_app_init(&app);
+    CHECK(bf_app_try_connect(&app, 1000) == 1);
+    CHECK(app.connected == 1);
+    uint32_t first_session = app.session_id;
+    CHECK(first_session != 0);
+    CHECK(app.fc.valid == 1 && app.vtx_live.valid == 1);
+
+    /* Simulate user editing a value when the USB cable is pulled */
+    app.tab = BF_TAB_VTX;
+    app.editing = 1;
+
+    /* Yank cable (closes PTY master cleanly via condvar handoff) */
+    mock_fc_simulate_disconnect(&fc);
+
+    /* Poll triggers immediate disconnect detection */
+    CHECK(bf_app_poll(&app, 2000) == 1);
+    CHECK(app.connected == 0);
+    CHECK(app.editing == 0);
+    CHECK(!msp_conn_is_open(&app.msp));
+    CHECK(app.fc.valid == 0 && app.vtx_live.valid == 0);
+    CHECK(strstr(app.notice, "disconnected") != NULL);
+
+    /* Re-plug USB FC (new PTY device node) */
+    mock_fc_set_vbat(&fc, 1580);
+    CHECK(mock_fc_reconnect_pty(&fc) == 0);
+    CHECK(setenv("BFCONFIG_PORT", fc.pty_path, 1) == 0);
+
+    /* Poll after reconnect interval re-establishes connection cleanly */
+    CHECK(bf_app_poll(&app, 3000) == 1);
+    CHECK(app.connected == 1);
+    CHECK(app.session_id > first_session);
+    CHECK(app.analog.vbat_cv == 1580);
+    /* Stale disconnect failure notice must not persist after reconnect */
+    CHECK(app.notice_failed == 0);
+
+    bf_app_shutdown(&app);
+    mock_fc_stop(&fc);
+    unsetenv("BFCONFIG_PORT");
+    printf("  [ok] disconnect detection & automatic reconnect recovery (PTY)\n");
+}
+
+/* ---- 5. 5-way joystick UI workflow & confirmation modal tests ------------ */
+
+static void test_ui_joystick_flows_and_safety(void) {
+    mock_fc fc;
+    mock_fc_init(&fc);
+    CHECK(mock_fc_start_pty(&fc) == 0);
+    CHECK(setenv("BFCONFIG_PORT", fc.pty_path, 1) == 0);
+
+    bf_app app;
+    bf_app_init(&app);
+    CHECK(bf_app_try_connect(&app, 1000) == 1);
+    CHECK(app.tab == BF_TAB_STATUS);
+
+    /* Switch to VTX tab (RIGHT), edit Band, cancel with BACK -> must revert */
+    bf_ui_handle_key(&app, TG_UI_RIGHT, 1010);
+    CHECK(app.tab == BF_TAB_VTX);
+    CHECK(app.vtx_edit.band == 5);
+    bf_ui_handle_key(&app, TG_UI_OK, 1020);
+    CHECK(app.editing == 1);
+    bf_ui_handle_key(&app, TG_UI_LEFT, 1030);
+    CHECK(app.vtx_edit.band == 4 && app.vtx_dirty == 1);
+    bf_ui_handle_key(&app, TG_UI_BACK, 1040);
+    CHECK(app.editing == 0 && app.vtx_edit.band == 5 && app.vtx_dirty == 0);
+
+    /* Edit Channel 5 -> 6, commit with OK, toggle Pit Mode, Save to EEPROM (row 5) */
+    bf_ui_handle_key(&app, TG_UI_DOWN, 1050); /* row 1 = Channel */
+    bf_ui_handle_key(&app, TG_UI_OK, 1060);
+    bf_ui_handle_key(&app, TG_UI_RIGHT, 1070); /* CH 5 -> 6 */
+    bf_ui_handle_key(&app, TG_UI_OK, 1080);
+    CHECK(app.vtx_edit.channel == 6 && app.vtx_dirty == 1);
+    bf_ui_handle_key(&app, TG_UI_DOWN, 1090); /* row 2 = Power */
+    bf_ui_handle_key(&app, TG_UI_DOWN, 1100); /* row 3 = Pit Mode */
+    bf_ui_handle_key(&app, TG_UI_OK, 1110);   /* toggle Pit ON */
+    CHECK(app.vtx_edit.pit_mode == 1);
+    bf_ui_handle_key(&app, TG_UI_DOWN, 1120); /* row 4 = Apply */
+    bf_ui_handle_key(&app, TG_UI_DOWN, 1130); /* row 5 = Save to EEPROM */
+    bf_ui_handle_key(&app, TG_UI_OK, 1140);
+    CHECK(app.vtx_dirty == 0 && app.vtx_live.channel == 6 && app.vtx_live.pit_mode == 1);
+
+    /* Switch to Actions tab -> test Reboot confirm modal Cancel default & Confirm DFU */
+    bf_ui_handle_key(&app, TG_UI_RIGHT, 1200); /* Rates */
+    bf_ui_handle_key(&app, TG_UI_RIGHT, 1210); /* PID */
+    bf_ui_handle_key(&app, TG_UI_RIGHT, 1220); /* Actions */
+    CHECK(app.tab == BF_TAB_ACTIONS);
+
+    /* Select Reboot (row 1), press OK -> modal defaults to Cancel (focus 1) */
+    bf_ui_handle_key(&app, TG_UI_DOWN, 1230);
+    bf_ui_handle_key(&app, TG_UI_OK, 1240);
+    CHECK(app.confirm_kind == BF_CONFIRM_REBOOT && app.confirm_focus == 1);
+    /* Pressing OK immediately cancels (safety default!) */
+    bf_ui_handle_key(&app, TG_UI_OK, 1250);
+    CHECK(app.confirm_kind == BF_CONFIRM_NONE && app.connected == 1);
+    pthread_mutex_lock(&fc.mu);
+    CHECK(fc.reboot_count == 0);
+    pthread_mutex_unlock(&fc.mu);
+
+    /* Arm the FC -> UI blocks opening Actions confirmation AND blocks VTX Save! */
+    mock_fc_set_armed(&fc, 1);
+    bf_app_poll(&app, 3000);
+    CHECK(app.status.armed == 1);
+    bf_ui_handle_key(&app, TG_UI_OK, 3010);
+    CHECK(app.confirm_kind == BF_CONFIRM_NONE);
+    CHECK(app.notice_failed == 1 && strstr(app.notice, "ARMED") != NULL);
+
+    /* Disarm and confirm Enter DFU (row 2 -> OK -> LEFT to Confirm -> OK) */
+    mock_fc_set_armed(&fc, 0);
+    bf_app_poll(&app, 5000);
+    CHECK(app.status.armed == 0);
+    bf_ui_handle_key(&app, TG_UI_DOWN, 5010); /* row 2 = Enter DFU */
+    bf_ui_handle_key(&app, TG_UI_OK, 5020);
+    CHECK(app.confirm_kind == BF_CONFIRM_DFU && app.confirm_focus == 1);
+    bf_ui_handle_key(&app, TG_UI_LEFT, 5030); /* focus Confirm */
+    bf_ui_handle_key(&app, TG_UI_OK, 5040);
+    CHECK(app.confirm_kind == BF_CONFIRM_NONE);
+    CHECK(app.connected == 0); /* disconnected for DFU */
+
+    pthread_mutex_lock(&fc.mu);
+    CHECK(fc.set_vtx_count == 1 && fc.eeprom_write_count == 1 && fc.dfu_count == 1);
+    pthread_mutex_unlock(&fc.mu);
+
+    /* BACK on main screen sets quit = 1 */
+    bf_ui_handle_key(&app, TG_UI_BACK, 5050);
+    CHECK(app.quit == 1);
+
+    bf_app_shutdown(&app);
+    mock_fc_stop(&fc);
+    unsetenv("BFCONFIG_PORT");
+    printf("  [ok] 5-way joystick UI state machine & confirmation dialogs\n");
+}
+
+/* ---- 6. Real tg_ui font-metric zero-overlap & clipping audit ------------- */
+
+static void assert_audit_clean(const char *label, const bf_ui_audit *a, int allow_trunc) {
+    if (a->overflow || a->count <= 0) {
+        fprintf(stderr, "FAIL layout [%s]: count=%d overflow=%d\n", label, a->count, a->overflow);
+        exit(1);
+    }
+    for (int i = 0; i < a->count; i++) {
+        const bf_ui_box *b = &a->boxes[i];
+        if (!allow_trunc && b->truncated) {
+            fprintf(stderr, "FAIL layout [%s]: unexpected truncation on \"%s\" (w=%d clip_w=%d)\n",
+                    label, b->text, b->w, b->clip_w);
+            exit(1);
+        }
+        /* Must fit strictly inside popup card */
+        if (b->x < BF_CARD_X || b->y < BF_CARD_Y ||
+            b->x + b->w > BF_CARD_X + BF_CARD_W || b->y + b->h > BF_CARD_Y + BF_CARD_H) {
+            fprintf(stderr, "FAIL layout [%s]: box \"%s\" (%d,%d %dx%d) exceeds popup card\n",
+                    label, b->text, b->x, b->y, b->w, b->h);
+            exit(1);
+        }
+        /* Must fit strictly inside its own container clip rect */
+        if (b->x < b->clip_x || b->y < b->clip_y ||
+            b->x + b->w > b->clip_x + b->clip_w || b->y + b->h > b->clip_y + b->clip_h) {
+            fprintf(stderr, "FAIL layout [%s]: box \"%s\" (%d,%d %dx%d) exceeds clip (%d,%d %dx%d)\n",
+                    label, b->text, b->x, b->y, b->w, b->h,
+                    b->clip_x, b->clip_y, b->clip_w, b->clip_h);
+            exit(1);
+        }
+        /* Pairwise overlap check on same layer */
+        for (int j = i + 1; j < a->count; j++) {
+            const bf_ui_box *o = &a->boxes[j];
+            if (b->layer != o->layer) continue;
+            int sep = (b->x + b->w <= o->x) || (o->x + o->w <= b->x) ||
+                      (b->y + b->h <= o->y) || (o->y + o->h <= b->y);
+            if (!sep) {
+                fprintf(stderr,
+                        "FAIL layout [%s]: OVERLAP between \"%s\" (%d,%d %dx%d) and \"%s\" (%d,%d %dx%d)\n",
+                        label, b->text, b->x, b->y, b->w, b->h,
+                        o->text, o->x, o->y, o->w, o->h);
+                exit(1);
+            }
+        }
+    }
+}
+
+static void test_ui_layout_no_text_overlap(void) {
+    tg_ui *ui = tg_ui_open_popup("bfconfig-test");
+    CHECK(ui != NULL);
+
+    bf_app app;
+    bf_app_init(&app);
+    bf_ui_audit audit;
+
+    /* A. All 5 tabs while disconnected */
+    for (int t = 0; t < BF_TAB_COUNT; t++) {
+        app.tab = t;
+        bf_ui_render(ui, &app, &audit);
+        char lbl[48];
+        snprintf(lbl, sizeof lbl, "disconnected tab %d", t);
+        assert_audit_clean(lbl, &audit, 0);
+    }
+
+    /* B. Connect to mock FC and check all 5 tabs disarmed */
+    mock_fc fc;
+    mock_fc_init(&fc);
+    int cfd = -1;
+    CHECK(mock_fc_start_socketpair(&fc, &cfd) == 0);
+    CHECK(msp_conn_attach_fd(&app.msp, cfd, "/dev/ttyACM0") == MSP_OK);
+    CHECK(bf_app_sync_all(&app, 1000) == 1);
+    CHECK(app.connected == 1);
+
+    for (int t = 0; t < BF_TAB_COUNT; t++) {
+        app.tab = t;
+        bf_ui_render(ui, &app, &audit);
+        char lbl[48];
+        snprintf(lbl, sizeof lbl, "connected-disarmed tab %d", t);
+        assert_audit_clean(lbl, &audit, 0);
+    }
+
+    /* C. Armed state with red banner across all 5 tabs */
+    app.status.armed = 1;
+    for (int t = 0; t < BF_TAB_COUNT; t++) {
+        app.tab = t;
+        bf_ui_render(ui, &app, &audit);
+        char lbl[48];
+        snprintf(lbl, sizeof lbl, "connected-armed tab %d", t);
+        assert_audit_clean(lbl, &audit, 0);
+    }
+    app.status.armed = 0;
+
+    /* D. Editing states on VTX, Rates, PID with dirty flags */
+    app.vtx_dirty = 1; app.rc_dirty = 1; app.pid_dirty = 1;
+    app.editing = 1;
+    app.tab = BF_TAB_VTX; app.sel[BF_TAB_VTX] = 0;
+    bf_ui_render(ui, &app, &audit);
+    assert_audit_clean("editing VTX", &audit, 0);
+
+    app.tab = BF_TAB_RATES; app.sel[BF_TAB_RATES] = 4;
+    bf_ui_render(ui, &app, &audit);
+    assert_audit_clean("editing Rates", &audit, 0);
+
+    app.tab = BF_TAB_PID; app.sel[BF_TAB_PID] = 8;
+    bf_ui_render(ui, &app, &audit);
+    assert_audit_clean("editing PID", &audit, 0);
+    app.editing = 0;
+
+    /* E. All 3 confirmation modals */
+    app.tab = BF_TAB_ACTIONS;
+    for (int k = BF_CONFIRM_EEPROM; k <= BF_CONFIRM_DFU; k++) {
+        app.confirm_kind = k;
+        app.confirm_focus = (k == BF_CONFIRM_EEPROM) ? 0 : 1;
+        bf_ui_render(ui, &app, &audit);
+        char lbl[48];
+        snprintf(lbl, sizeof lbl, "confirm modal %d", k);
+        assert_audit_clean(lbl, &audit, 0);
+    }
+    app.confirm_kind = BF_CONFIRM_NONE;
+
+    /* F. Stress test: very long target name & many arming disable flags (no overlap even when truncated) */
+    app.tab = BF_TAB_STATUS;
+    snprintf(app.fc.target_name, sizeof app.fc.target_name, "SUPER_LONG_CUSTOM_FLIGHT_CONTROLLER_H743_REV9");
+    app.status.arming_disable_flags = 0x03ffffffu;
+    bf_ui_render(ui, &app, &audit);
+    assert_audit_clean("stress long strings", &audit, 1);
+
+    bf_app_shutdown(&app);
+    mock_fc_stop(&fc);
+    tg_ui_close(ui);
+    printf("  [ok] real tg_ui font-metric layout audit (0 overlaps, 0 out-of-bounds across all views)\n");
+}
+
+int main(void) {
+    printf("bfconfig C test suite:\n");
+    test_msp_parser_valid_and_bounds();
+    test_msp_parser_corrupted_and_resync();
+    test_armed_barrier_blocks_all_writes();
+    test_read_modify_set_eeprom_cycle_pty();
+    test_disconnect_and_reconnect_pty();
+    test_ui_joystick_flows_and_safety();
+    test_ui_layout_no_text_overlap();
+    printf("ALL PASSED\n");
+    return 0;
+}
