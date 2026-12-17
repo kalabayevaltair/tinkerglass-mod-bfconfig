@@ -24,15 +24,27 @@
 
 static void print_stats(mock_fc *fc) {
     pthread_mutex_lock(&fc->mu);
-    printf("STATS name=%s band=%u ch=%u pwr=%u pit=%u r_rc=%u r_sr=%u r_ex=%u tl_type=%u tl_pct=%u p_r=%u i_r=%u d_r=%u "
-           "set_name=%d set_vtx=%d set_rc=%d set_pid=%d eeprom=%d reboot=%d dfu=%d writes=%d armed=%d\n",
+    uint8_t rp = fc->rate_profile_eeprom < MSP_RATE_PROFILE_COUNT ? fc->rate_profile_eeprom : 0;
+    uint8_t pp = fc->pid_profile_eeprom < MSP_PID_PROFILE_COUNT ? fc->pid_profile_eeprom : 0;
+    unsigned bat_min  = (unsigned)fc->bat_eeprom[7]  | ((unsigned)fc->bat_eeprom[8]  << 8);
+    unsigned bat_max  = (unsigned)fc->bat_eeprom[9]  | ((unsigned)fc->bat_eeprom[10] << 8);
+    unsigned bat_warn = (unsigned)fc->bat_eeprom[11] | ((unsigned)fc->bat_eeprom[12] << 8);
+    unsigned bat_cap  = (unsigned)fc->bat_eeprom[3]  | ((unsigned)fc->bat_eeprom[4]  << 8);
+    printf("STATS name=%s band=%u ch=%u pwr=%u pit=%u "
+           "pid_prof=%u rate_prof=%u r_rc=%u r_sr=%u r_ex=%u tl_type=%u tl_pct=%u p_r=%u i_r=%u d_r=%u "
+           "bat_min=%u bat_warn=%u bat_max=%u bat_cap=%u vsrc=%u isrc=%u "
+           "set_name=%d set_bat=%d set_vtx=%d set_rc=%d set_pid=%d sel_set=%d acc_cal=%d eeprom=%d reboot=%d dfu=%d writes=%d armed=%d\n",
            fc->name_eeprom,
            (unsigned)fc->vtx_eeprom.band, (unsigned)fc->vtx_eeprom.channel,
            (unsigned)fc->vtx_eeprom.power, (unsigned)fc->vtx_eeprom.pit_mode,
-           (unsigned)fc->rc_eeprom[0], (unsigned)fc->rc_eeprom[2], (unsigned)fc->rc_eeprom[1],
-           (unsigned)fc->rc_eeprom[14], (unsigned)fc->rc_eeprom[15],
-           (unsigned)fc->pid_eeprom[0], (unsigned)fc->pid_eeprom[1], (unsigned)fc->pid_eeprom[2],
-           fc->set_name_count, fc->set_vtx_count, fc->set_rc_tuning_count, fc->set_pid_count,
+           (unsigned)fc->pid_profile, (unsigned)fc->rate_profile,
+           (unsigned)fc->rc_eeprom[rp][0], (unsigned)fc->rc_eeprom[rp][2], (unsigned)fc->rc_eeprom[rp][1],
+           (unsigned)fc->rc_eeprom[rp][14], (unsigned)fc->rc_eeprom[rp][15],
+           (unsigned)fc->pid_eeprom[pp][0], (unsigned)fc->pid_eeprom[pp][1], (unsigned)fc->pid_eeprom[pp][2],
+           bat_min, bat_warn, bat_max, bat_cap,
+           (unsigned)fc->bat_eeprom[5], (unsigned)fc->bat_eeprom[6],
+           fc->set_name_count, fc->set_bat_count, fc->set_vtx_count, fc->set_rc_tuning_count, fc->set_pid_count,
+           fc->select_setting_count, fc->acc_calib_count,
            fc->eeprom_write_count, fc->reboot_count, fc->dfu_count,
            fc->total_write_cmds, fc->armed);
     fflush(stdout);

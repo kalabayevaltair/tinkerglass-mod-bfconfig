@@ -50,7 +50,7 @@ typedef struct {
 } rect_t;
 
 static const char *const TAB_LABELS[BF_TAB_COUNT] = {
-    "Status", "VTX", "Rates", "PID", "Actions",
+    "Status", "VTX", "Rates", "PID", "Battery", "Actions",
 };
 
 static const char *const AXIS_SHORT[MSP_AXIS_COUNT] = { "ROLL", "PITCH", "YAW" };
@@ -65,6 +65,7 @@ static int tab_row_count(int tab) {
     case BF_TAB_VTX:     return BF_VTX_ROWS;
     case BF_TAB_RATES:   return BF_RATES_ROWS;
     case BF_TAB_PID:     return BF_PID_ROWS;
+    case BF_TAB_BATTERY: return BF_BATTERY_ROWS;
     case BF_TAB_ACTIONS: return BF_ACTIONS_ROWS;
     default:             return 1;
     }
@@ -106,6 +107,8 @@ void bf_app_mark_disconnected(bf_app *app, const char *reason, int64_t now_ms) {
     app->name_edit[0] = 0;
     app->name_buf[0] = 0;
     app->confirm_kind = BF_CONFIRM_NONE;
+    app->acc_calib_pending = 0;
+    app->profile_edit_idx = 0;
     app->fc.valid = 0;
     app->status.valid = 0;
     app->analog.valid = 0;
@@ -118,6 +121,9 @@ void bf_app_mark_disconnected(bf_app *app, const char *reason, int64_t now_ms) {
     app->pid_live.valid = 0;
     app->pid_edit.valid = 0;
     app->pid_dirty = 0;
+    app->bat_live.valid = 0;
+    app->bat_edit.valid = 0;
+    app->bat_dirty = 0;
     if (reason && *reason) {
         app->session_id = 0;
         bf_app_set_notice(app, reason, 1, now_ms);
@@ -202,6 +208,16 @@ int bf_app_sync_all(bf_app *app, int64_t now_ms) {
         return 1;
     }
 
+    msp_battery_config bat;
+    if (msp_get_battery_config(&app->msp, &bat) == MSP_OK) {
+        app->bat_live = bat;
+        app->bat_edit = bat;
+        app->bat_dirty = 0;
+    } else if (!msp_conn_is_open(&app->msp)) {
+        bf_app_mark_disconnected(app, "USB FC disconnected", now_ms);
+        return 1;
+    }
+
     app->connected = 1;
     app->session_id = app->msp.session_id;
     app->last_poll_ms = now_ms;
@@ -240,9 +256,34 @@ int bf_app_try_connect(bf_app *app, int64_t now_ms) {
     return 0;
 }
 
+int bf_app_run_pending(bf_app *app, int64_t now_ms) {
+    if (!app || !app->acc_calib_pending) return 0;
+    app->acc_calib_pending = 0;
+    if (!app->connected) {
+        bf_app_set_notice(app, "No USB FC connected", 1, now_ms);
+        return 1;
+    }
+    int rc = msp_acc_calibration(&app->msp);
+    if (rc != MSP_OK) return handle_msp_error(app, rc, now_ms);
+
+    msp_status_info st;
+    if (msp_get_status(&app->msp, &st) == MSP_OK) {
+        app->status = st;
+    } else if (!msp_conn_is_open(&app->msp)) {
+        bf_app_mark_disconnected(app, "USB FC disconnected", now_ms);
+        return 1;
+    }
+    bf_app_set_notice(app, "Accelerometer calibration: Done", 0, now_ms);
+    return 1;
+}
+
 int bf_app_poll(bf_app *app, int64_t now_ms) {
     if (!app) return 0;
     int changed = 0;
+
+    if (app->acc_calib_pending) {
+        if (bf_app_run_pending(app, now_ms)) changed = 1;
+    }
 
     if (app->notice[0] && app->notice_until_ms > 0 && now_ms >= app->notice_until_ms) {
         app->notice[0] = 0;
@@ -330,6 +371,14 @@ static void recompute_pid_dirty(bf_app *app) {
         }
     }
     app->pid_dirty = dirty;
+}
+
+static void recompute_bat_dirty(bf_app *app) {
+    app->bat_dirty = app->bat_live.valid && app->bat_edit.valid && (
+        app->bat_edit.vbat_min_cell_cv != app->bat_live.vbat_min_cell_cv ||
+        app->bat_edit.vbat_warn_cell_cv != app->bat_live.vbat_warn_cell_cv ||
+        app->bat_edit.vbat_max_cell_cv != app->bat_live.vbat_max_cell_cv ||
+        app->bat_edit.capacity_mah != app->bat_live.capacity_mah);
 }
 
 static uint8_t *rate_field_ptr(msp_rc_tuning *rc, int row, int *lo, int *hi) {
@@ -468,6 +517,77 @@ static int apply_pid(bf_app *app, int save_eeprom, int64_t now_ms) {
     return 1;
 }
 
+static int apply_battery(bf_app *app, int save_eeprom, int64_t now_ms) {
+    if (!app->connected) { bf_app_set_notice(app, "No USB FC connected", 1, now_ms); return 1; }
+    if (!app->bat_edit.valid) { bf_app_set_notice(app, "Battery config not loaded", 1, now_ms); return 1; }
+    if (!save_eeprom || app->bat_dirty) {
+        int rc = msp_set_battery_config(&app->msp, &app->bat_edit);
+        if (rc != MSP_OK) return handle_msp_error(app, rc, now_ms);
+        msp_battery_config fresh;
+        if (msp_get_battery_config(&app->msp, &fresh) == MSP_OK) {
+            app->bat_live = fresh;
+            app->bat_edit = fresh;
+        } else if (!msp_conn_is_open(&app->msp)) {
+            bf_app_mark_disconnected(app, "USB FC disconnected", now_ms);
+            return 1;
+        } else {
+            app->bat_live = app->bat_edit;
+        }
+        app->bat_dirty = 0;
+    }
+    if (save_eeprom) {
+        int rc = msp_eeprom_write(&app->msp);
+        if (rc != MSP_OK) return handle_msp_error(app, rc, now_ms);
+        bf_app_set_notice(app, "Battery config saved to EEPROM", 0, now_ms);
+    } else {
+        bf_app_set_notice(app, "Battery applied (RAM) — Save for EEPROM", 0, now_ms);
+    }
+    return 1;
+}
+
+static int switch_profile(bf_app *app, int is_rate, uint8_t target_idx, int64_t now_ms) {
+    if (!app->connected) { bf_app_set_notice(app, "No USB FC connected", 1, now_ms); return 1; }
+    int rc = is_rate ? msp_select_rate_profile(&app->msp, target_idx)
+                     : msp_select_pid_profile(&app->msp, target_idx);
+    if (rc != MSP_OK) return handle_msp_error(app, rc, now_ms);
+
+    msp_status_info st;
+    rc = msp_get_status(&app->msp, &st);
+    if (rc != MSP_OK) return handle_msp_error(app, rc, now_ms);
+    app->status = st;
+
+    msp_pid_config pid;
+    if (msp_get_pid(&app->msp, &pid) == MSP_OK) {
+        if (!is_rate || !app->pid_dirty) {
+            app->pid_live = pid;
+            app->pid_edit = pid;
+            app->pid_dirty = 0;
+        }
+    } else if (!msp_conn_is_open(&app->msp)) {
+        bf_app_mark_disconnected(app, "USB FC disconnected", now_ms);
+        return 1;
+    }
+
+    msp_rc_tuning rct;
+    if (msp_get_rc_tuning(&app->msp, &rct) == MSP_OK) {
+        if (is_rate || !app->rc_dirty) {
+            app->rc_live = rct;
+            app->rc_edit = rct;
+            app->rc_dirty = 0;
+        }
+    } else if (!msp_conn_is_open(&app->msp)) {
+        bf_app_mark_disconnected(app, "USB FC disconnected", now_ms);
+        return 1;
+    }
+
+    char msg[96];
+    uint8_t active = is_rate ? st.rate_profile : st.pid_profile;
+    snprintf(msg, sizeof msg, "Switched to %s Profile #%u",
+             is_rate ? "Rate" : "PID", (unsigned)active + 1u);
+    bf_app_set_notice(app, msg, 0, now_ms);
+    return 1;
+}
+
 static int execute_confirmed_action(bf_app *app, int kind, int64_t now_ms) {
     if (!app->connected) {
         bf_app_set_notice(app, "No USB FC connected", 1, now_ms);
@@ -477,6 +597,11 @@ static int execute_confirmed_action(bf_app *app, int kind, int64_t now_ms) {
         int rc = msp_eeprom_write(&app->msp);
         if (rc != MSP_OK) return handle_msp_error(app, rc, now_ms);
         bf_app_set_notice(app, "Configuration saved to EEPROM", 0, now_ms);
+        return 1;
+    }
+    if (kind == BF_CONFIRM_ACC_CALIB) {
+        app->acc_calib_pending = 1;
+        bf_app_set_notice(app, "Calibrating accelerometer — keep quad level…", 0, now_ms);
         return 1;
     }
     if (kind == BF_CONFIRM_REBOOT || kind == BF_CONFIRM_DFU) {
@@ -512,33 +637,58 @@ static void adjust_editing_value(bf_app *app, int delta) {
             app->vtx_edit.pit_mode = app->vtx_edit.pit_mode ? 0 : 1;
         }
         recompute_vtx_dirty(app);
-    } else if (app->tab == BF_TAB_RATES && app->rc_edit.valid) {
-        if (row < 9) {
+    } else if (app->tab == BF_TAB_RATES) {
+        if (row == BF_RATES_ROW_PROFILE) {
+            int p = (int)app->profile_edit_idx + delta;
+            p = ((p % MSP_RATE_PROFILE_COUNT) + MSP_RATE_PROFILE_COUNT) % MSP_RATE_PROFILE_COUNT;
+            app->profile_edit_idx = (uint8_t)p;
+        } else if (app->rc_edit.valid && row >= 1 && row <= 9) {
             int lo = 0, hi = 100;
-            uint8_t *vp = rate_field_ptr(&app->rc_edit, row, &lo, &hi);
+            uint8_t *vp = rate_field_ptr(&app->rc_edit, row - 1, &lo, &hi);
             if (vp) {
                 *vp = (uint8_t)clamp_int((int)*vp + delta, lo, hi);
                 recompute_rc_dirty(app);
             }
-        } else if (row == BF_RATES_ROW_THR_TYPE && app->rc_edit.has_throttle_limit) {
+        } else if (app->rc_edit.valid && row == BF_RATES_ROW_THR_TYPE && app->rc_edit.has_throttle_limit) {
             int t = (int)app->rc_edit.throttle_limit_type + delta;
             t = ((t % MSP_THR_LIMIT_COUNT) + MSP_THR_LIMIT_COUNT) % MSP_THR_LIMIT_COUNT;
             app->rc_edit.throttle_limit_type = (uint8_t)t;
             recompute_rc_dirty(app);
-        } else if (row == BF_RATES_ROW_THR_PCT && app->rc_edit.has_throttle_limit &&
+        } else if (app->rc_edit.valid && row == BF_RATES_ROW_THR_PCT && app->rc_edit.has_throttle_limit &&
                    app->rc_edit.throttle_limit_type != MSP_THR_LIMIT_OFF) {
             app->rc_edit.throttle_limit_percent = (uint8_t)clamp_int(
                 (int)app->rc_edit.throttle_limit_percent + delta,
                 MSP_THR_LIMIT_MIN_PCT, MSP_THR_LIMIT_MAX_PCT);
             recompute_rc_dirty(app);
         }
-    } else if (app->tab == BF_TAB_PID && app->pid_edit.valid && row < 9) {
-        int lo = 0, hi = 250;
-        uint8_t *vp = pid_field_ptr(&app->pid_edit, row, &lo, &hi);
-        if (vp) {
-            *vp = (uint8_t)clamp_int((int)*vp + delta, lo, hi);
-            recompute_pid_dirty(app);
+    } else if (app->tab == BF_TAB_PID) {
+        if (row == BF_PID_ROW_PROFILE) {
+            int p = (int)app->profile_edit_idx + delta;
+            p = ((p % MSP_PID_PROFILE_COUNT) + MSP_PID_PROFILE_COUNT) % MSP_PID_PROFILE_COUNT;
+            app->profile_edit_idx = (uint8_t)p;
+        } else if (app->pid_edit.valid && row >= 1 && row <= 9) {
+            int lo = 0, hi = 250;
+            uint8_t *vp = pid_field_ptr(&app->pid_edit, row - 1, &lo, &hi);
+            if (vp) {
+                *vp = (uint8_t)clamp_int((int)*vp + delta, lo, hi);
+                recompute_pid_dirty(app);
+            }
         }
+    } else if (app->tab == BF_TAB_BATTERY && app->bat_edit.valid) {
+        if (row == BF_BAT_ROW_MIN_CELL) {
+            app->bat_edit.vbat_min_cell_cv = (uint16_t)clamp_int(
+                (int)app->bat_edit.vbat_min_cell_cv + delta, MSP_BAT_CELL_MIN_CV, MSP_BAT_CELL_MAX_CV);
+        } else if (row == BF_BAT_ROW_WARN_CELL) {
+            app->bat_edit.vbat_warn_cell_cv = (uint16_t)clamp_int(
+                (int)app->bat_edit.vbat_warn_cell_cv + delta, MSP_BAT_CELL_MIN_CV, MSP_BAT_CELL_MAX_CV);
+        } else if (row == BF_BAT_ROW_MAX_CELL) {
+            app->bat_edit.vbat_max_cell_cv = (uint16_t)clamp_int(
+                (int)app->bat_edit.vbat_max_cell_cv + delta, MSP_BAT_CELL_MIN_CV, MSP_BAT_CELL_MAX_CV);
+        } else if (row == BF_BAT_ROW_CAPACITY) {
+            app->bat_edit.capacity_mah = (uint16_t)clamp_int(
+                (int)app->bat_edit.capacity_mah + delta, 0, MSP_BAT_CAP_MAX_MAH);
+        }
+        recompute_bat_dirty(app);
     }
 }
 
@@ -551,22 +701,36 @@ static void revert_editing_value(bf_app *app) {
         else if (row == 3) app->vtx_edit.pit_mode = (uint8_t)app->edit_orig;
         app->vtx_edit.freq_mhz = msp_vtx_freq_mhz(app->vtx_edit.band, app->vtx_edit.channel);
         recompute_vtx_dirty(app);
-    } else if (app->tab == BF_TAB_RATES && app->rc_edit.valid) {
-        if (row < 9) {
-            int lo = 0, hi = 100;
-            uint8_t *vp = rate_field_ptr(&app->rc_edit, row, &lo, &hi);
-            if (vp) *vp = (uint8_t)app->edit_orig;
-        } else if (row == BF_RATES_ROW_THR_TYPE) {
-            app->rc_edit.throttle_limit_type = (uint8_t)app->edit_orig;
-        } else if (row == BF_RATES_ROW_THR_PCT) {
-            app->rc_edit.throttle_limit_percent = (uint8_t)app->edit_orig;
+    } else if (app->tab == BF_TAB_RATES) {
+        if (row == BF_RATES_ROW_PROFILE) {
+            app->profile_edit_idx = (uint8_t)app->edit_orig;
+        } else if (app->rc_edit.valid) {
+            if (row >= 1 && row <= 9) {
+                int lo = 0, hi = 100;
+                uint8_t *vp = rate_field_ptr(&app->rc_edit, row - 1, &lo, &hi);
+                if (vp) *vp = (uint8_t)app->edit_orig;
+            } else if (row == BF_RATES_ROW_THR_TYPE) {
+                app->rc_edit.throttle_limit_type = (uint8_t)app->edit_orig;
+            } else if (row == BF_RATES_ROW_THR_PCT) {
+                app->rc_edit.throttle_limit_percent = (uint8_t)app->edit_orig;
+            }
+            recompute_rc_dirty(app);
         }
-        recompute_rc_dirty(app);
-    } else if (app->tab == BF_TAB_PID && app->pid_edit.valid && row < 9) {
-        int lo = 0, hi = 250;
-        uint8_t *vp = pid_field_ptr(&app->pid_edit, row, &lo, &hi);
-        if (vp) *vp = (uint8_t)app->edit_orig;
-        recompute_pid_dirty(app);
+    } else if (app->tab == BF_TAB_PID) {
+        if (row == BF_PID_ROW_PROFILE) {
+            app->profile_edit_idx = (uint8_t)app->edit_orig;
+        } else if (app->pid_edit.valid && row >= 1 && row <= 9) {
+            int lo = 0, hi = 250;
+            uint8_t *vp = pid_field_ptr(&app->pid_edit, row - 1, &lo, &hi);
+            if (vp) *vp = (uint8_t)app->edit_orig;
+            recompute_pid_dirty(app);
+        }
+    } else if (app->tab == BF_TAB_BATTERY && app->bat_edit.valid) {
+        if (row == BF_BAT_ROW_MIN_CELL) app->bat_edit.vbat_min_cell_cv = (uint16_t)app->edit_orig;
+        else if (row == BF_BAT_ROW_WARN_CELL) app->bat_edit.vbat_warn_cell_cv = (uint16_t)app->edit_orig;
+        else if (row == BF_BAT_ROW_MAX_CELL) app->bat_edit.vbat_max_cell_cv = (uint16_t)app->edit_orig;
+        else if (row == BF_BAT_ROW_CAPACITY) app->bat_edit.capacity_mah = (uint16_t)app->edit_orig;
+        recompute_bat_dirty(app);
     }
 }
 
@@ -629,25 +793,46 @@ int bf_ui_handle_key(bf_app *app, int key, int64_t now_ms) {
         return 0;
     }
 
-    /* Value editing mode on VTX / Rates / PID rows. */
+    /* Value editing mode on VTX / Rates / PID / Battery rows. */
     if (app->editing) {
         int row = app->sel[app->tab];
-        if (key == TG_UI_LEFT)  { adjust_editing_value(app, -1); return 1; }
-        if (key == TG_UI_RIGHT) { adjust_editing_value(app, +1); return 1; }
+        int is_profile_row = (app->tab == BF_TAB_RATES && row == BF_RATES_ROW_PROFILE) ||
+                             (app->tab == BF_TAB_PID && row == BF_PID_ROW_PROFILE);
+        if (key == TG_UI_LEFT || key == TG_UI_RIGHT) {
+            int sign = key == TG_UI_RIGHT ? 1 : -1;
+            int step = 1;
+            if (app->tab == BF_TAB_BATTERY) {
+                if (row == BF_BAT_ROW_CAPACITY) step = 10;
+                else if (!app->bat_edit.has_16bit_voltage) step = 10;
+            }
+            adjust_editing_value(app, sign * step);
+            return 1;
+        }
         if (key == TG_UI_UP || key == TG_UI_DOWN) {
             int sign = key == TG_UI_UP ? 1 : -1;
+            if (is_profile_row || app->tab == BF_TAB_VTX ||
+                (app->tab == BF_TAB_RATES && row == BF_RATES_ROW_THR_TYPE)) {
+                return 0;
+            }
             if (app->tab == BF_TAB_RATES && row == BF_RATES_ROW_THR_PCT) {
                 adjust_editing_value(app, sign * 5);
                 return 1;
             }
-            if (app->tab != BF_TAB_VTX && !(app->tab == BF_TAB_RATES && row == BF_RATES_ROW_THR_TYPE)) {
-                adjust_editing_value(app, sign * 10);
+            if (app->tab == BF_TAB_BATTERY) {
+                int step = (row == BF_BAT_ROW_CAPACITY) ? 100 : 10;
+                adjust_editing_value(app, sign * step);
                 return 1;
             }
-            return 0;
+            adjust_editing_value(app, sign * 10);
+            return 1;
         }
         if (key == TG_UI_OK) {
             app->editing = 0;
+            if (is_profile_row) {
+                if (app->profile_edit_idx != (uint8_t)app->edit_orig) {
+                    return switch_profile(app, app->tab == BF_TAB_RATES, app->profile_edit_idx, now_ms);
+                }
+            }
             return 1;
         }
         if (key == TG_UI_BACK) {
@@ -719,6 +904,13 @@ int bf_ui_handle_key(bf_app *app, int key, int64_t now_ms) {
 
         case BF_TAB_RATES:
             if (!app->connected) { bf_app_set_notice(app, "Connect FC over USB first", 1, now_ms); return 1; }
+            if (row == BF_RATES_ROW_PROFILE) {
+                if (app->status.armed) { bf_app_set_notice(app, "Blocked: FC is ARMED", 1, now_ms); return 1; }
+                app->profile_edit_idx = (uint8_t)(app->status.rate_profile % MSP_RATE_PROFILE_COUNT);
+                app->edit_orig = app->profile_edit_idx;
+                app->editing = 1;
+                return 1;
+            }
             if (!app->rc_edit.valid) { bf_app_set_notice(app, "Rates not loaded", 1, now_ms); return 1; }
             if (row == BF_RATES_ROW_APPLY) return apply_rates(app, 0, now_ms);
             if (row == BF_RATES_ROW_SAVE) return apply_rates(app, 1, now_ms);
@@ -744,31 +936,51 @@ int bf_ui_handle_key(bf_app *app, int key, int64_t now_ms) {
                 app->editing = 1;
                 return 1;
             }
-            if (row < 9) {
+            if (row >= 1 && row <= 9) {
                 int lo = 0, hi = 100;
-                uint8_t *vp = rate_field_ptr(&app->rc_edit, row, &lo, &hi);
+                uint8_t *vp = rate_field_ptr(&app->rc_edit, row - 1, &lo, &hi);
                 if (vp) { app->edit_orig = *vp; app->editing = 1; }
             }
             return 1;
 
         case BF_TAB_PID:
             if (!app->connected) { bf_app_set_notice(app, "Connect FC over USB first", 1, now_ms); return 1; }
+            if (row == BF_PID_ROW_PROFILE) {
+                if (app->status.armed) { bf_app_set_notice(app, "Blocked: FC is ARMED", 1, now_ms); return 1; }
+                app->profile_edit_idx = (uint8_t)(app->status.pid_profile % MSP_PID_PROFILE_COUNT);
+                app->edit_orig = app->profile_edit_idx;
+                app->editing = 1;
+                return 1;
+            }
             if (!app->pid_edit.valid) { bf_app_set_notice(app, "PID not loaded", 1, now_ms); return 1; }
-            if (row == 9) return apply_pid(app, 0, now_ms);
-            if (row == 10) return apply_pid(app, 1, now_ms);
-            if (row < 9) {
+            if (row == BF_PID_ROW_APPLY) return apply_pid(app, 0, now_ms);
+            if (row == BF_PID_ROW_SAVE) return apply_pid(app, 1, now_ms);
+            if (row >= 1 && row <= 9) {
                 int lo = 0, hi = 250;
-                uint8_t *vp = pid_field_ptr(&app->pid_edit, row, &lo, &hi);
+                uint8_t *vp = pid_field_ptr(&app->pid_edit, row - 1, &lo, &hi);
                 if (vp) { app->edit_orig = *vp; app->editing = 1; }
             }
+            return 1;
+
+        case BF_TAB_BATTERY:
+            if (!app->connected) { bf_app_set_notice(app, "Connect FC over USB first", 1, now_ms); return 1; }
+            if (!app->bat_edit.valid) { bf_app_set_notice(app, "Battery config not loaded", 1, now_ms); return 1; }
+            if (row == BF_BAT_ROW_APPLY) return apply_battery(app, 0, now_ms);
+            if (row == BF_BAT_ROW_SAVE) return apply_battery(app, 1, now_ms);
+            if (row == BF_BAT_ROW_MIN_CELL) app->edit_orig = app->bat_edit.vbat_min_cell_cv;
+            else if (row == BF_BAT_ROW_WARN_CELL) app->edit_orig = app->bat_edit.vbat_warn_cell_cv;
+            else if (row == BF_BAT_ROW_MAX_CELL) app->edit_orig = app->bat_edit.vbat_max_cell_cv;
+            else if (row == BF_BAT_ROW_CAPACITY) app->edit_orig = app->bat_edit.capacity_mah;
+            app->editing = 1;
             return 1;
 
         case BF_TAB_ACTIONS:
             if (!app->connected) { bf_app_set_notice(app, "Connect FC over USB first", 1, now_ms); return 1; }
             if (app->status.armed) { bf_app_set_notice(app, "Blocked: FC is ARMED", 1, now_ms); return 1; }
-            if (row == 0) { app->confirm_kind = BF_CONFIRM_EEPROM; app->confirm_focus = 0; }
-            else if (row == 1) { app->confirm_kind = BF_CONFIRM_REBOOT; app->confirm_focus = 1; }
-            else if (row == 2) { app->confirm_kind = BF_CONFIRM_DFU; app->confirm_focus = 1; }
+            if (row == BF_ACTIONS_ROW_EEPROM) { app->confirm_kind = BF_CONFIRM_EEPROM; app->confirm_focus = 0; }
+            else if (row == BF_ACTIONS_ROW_ACC_CALIB) { app->confirm_kind = BF_CONFIRM_ACC_CALIB; app->confirm_focus = 1; }
+            else if (row == BF_ACTIONS_ROW_REBOOT) { app->confirm_kind = BF_CONFIRM_REBOOT; app->confirm_focus = 1; }
+            else if (row == BF_ACTIONS_ROW_DFU) { app->confirm_kind = BF_CONFIRM_DFU; app->confirm_focus = 1; }
             return 1;
 
         default:
@@ -964,8 +1176,9 @@ static void render_tabs(tg_ui *ui, const bf_app *app, bf_ui_audit *audit) {
         int dirty = (i == BF_TAB_STATUS && app->name_dirty) ||
                     (i == BF_TAB_VTX && app->vtx_dirty) ||
                     (i == BF_TAB_RATES && app->rc_dirty) ||
-                    (i == BF_TAB_PID && app->pid_dirty);
-        if (dirty) tg_ui_rect(ui, r.x + r.w - 20, r.y + (r.h - 10) / 2, 10, 10, 5,
+                    (i == BF_TAB_PID && app->pid_dirty) ||
+                    (i == BF_TAB_BATTERY && app->bat_dirty);
+        if (dirty) tg_ui_rect(ui, r.x + r.w - 15, r.y + (r.h - 8) / 2, 8, 8, 4,
                               (active && !app->editing) ? C_ACCENT_INK : C_AMBER);
         draw_text_center(ui, audit, 0, TG_FONT_STRONG, r, TAB_LABELS[i], fg);
     }
@@ -981,7 +1194,7 @@ static void render_banner(tg_ui *ui, const bf_app *app, bf_ui_audit *audit) {
         tg_ui_rect(ui, bar.x, bar.y, bar.w, bar.h, 10, C_DANGER_BG);
         tg_ui_outline(ui, bar.x, bar.y, bar.w, bar.h, 10, 2, C_DANGER);
         draw_text_left(ui, audit, 0, TG_FONT_SMALL, bar.x + 16, ty, bar.w - 32, bar,
-                       "ARMED — Write, Save, Reboot and DFU commands are blocked", C_DANGER);
+                       "ARMED — Write, Profile, Calibrate, Save, Reboot and DFU are blocked", C_DANGER);
         return;
     }
     if (app->notice[0]) {
@@ -994,7 +1207,7 @@ static void render_banner(tg_ui *ui, const bf_app *app, bf_ui_audit *audit) {
         return;
     }
     tg_ui_rect(ui, bar.x, bar.y, bar.w, bar.h, 10, C_SURFACE);
-    int any_dirty = app->name_dirty || app->vtx_dirty || app->rc_dirty || app->pid_dirty;
+    int any_dirty = app->name_dirty || app->vtx_dirty || app->rc_dirty || app->pid_dirty || app->bat_dirty;
     const char *msg = !app->connected
         ? "Plug FC into USB — auto-probing /dev/ttyACM0..3 and /dev/ttyUSB0..3 (115200 8N1)"
         : any_dirty
@@ -1263,34 +1476,70 @@ static void render_param_grid_tab(tg_ui *ui, const bf_app *app, bf_ui_audit *aud
     int loaded = is_pid ? (app->connected && app->pid_edit.valid) : (app->connected && app->rc_edit.valid);
     int dirty  = is_pid ? app->pid_dirty : app->rc_dirty;
 
-    /* Compact summary header */
-    rect_t hdr = { IX, top, IW, 38 };
-    char htxt[128];
-    if (!app->connected) {
-        snprintf(htxt, sizeof htxt, "Connect FC over USB to read and edit %s", is_pid ? "PID gains" : "Rates & Throttle Limit");
-    } else if (is_pid) {
-        snprintf(htxt, sizeof htxt, "PID Profile #%u · Roll / Pitch / Yaw (range 0..250)",
-                 (unsigned)app->status.pid_profile + 1u);
-    } else {
-        snprintf(htxt, sizeof htxt, "Rates Type: %s · Rate Profile #%u",
-                 msp_rates_type_name(app->rc_edit.rates_type),
-                 (unsigned)app->status.rate_profile + 1u);
-    }
-    const char *badge = !app->connected ? "OFFLINE" : dirty ? "MODIFIED" : "SYNCED";
-    uint32_t bcol = !app->connected ? C_MUTED : dirty ? C_AMBER : C_OK_GREEN;
-    int bw = tg_ui_text_width(ui, TG_FONT_SMALL, badge) + 24;
-    draw_text_right(ui, audit, 0, TG_FONT_SMALL, hdr.x + hdr.w - 8, hdr.y + (hdr.h - smh) / 2, bw, hdr, badge, bcol);
-    draw_text_left(ui, audit, 0, TG_FONT_SMALL, hdr.x + 4, hdr.y + (hdr.h - smh) / 2, hdr.w - bw - 24, hdr, htxt, C_MUTED);
+    /* Row 0: Interactive Active Profile selector (MSP_SELECT_SETTING, Profiles 1..3) + status badge */
+    {
+        rect_t r = { IX, top, IW, 46 };
+        int sel = (app->sel[tab] == 0);
+        int ed  = sel && app->editing;
+        draw_row_shell(ui, r, sel, ed, 0);
 
-    /* 9 parameter rows (3 axes x 3 params) */
-    int ry = is_pid ? top + 46 : top + 40;
-    int rh = is_pid ? 46 : 42;
-    int rg = is_pid ? 4 : 3;
+        rect_t pchip = { r.x + 16, r.y + (r.h - 38) / 2, 108, 38 };
+        tg_ui_rect(ui, pchip.x, pchip.y, pchip.w, pchip.h, 8, C_CHIP);
+        draw_text_center(ui, audit, 0, TG_FONT_SMALL, pchip, "PROF",
+                         (app->connected && !app->status.armed) ? C_ACCENT : C_MUTED);
+
+        const char *badge = !app->connected ? "OFFLINE" : dirty ? "MODIFIED" : "SYNCED";
+        uint32_t bcol = !app->connected ? C_MUTED : dirty ? C_AMBER : C_OK_GREEN;
+        int bw = tg_ui_text_width(ui, TG_FONT_SMALL, badge) + 24;
+        rect_t bp = { r.x + r.w - 16 - bw, r.y + (r.h - 38) / 2, bw, 38 };
+        tg_ui_rect(ui, bp.x, bp.y, bp.w, bp.h, 10, C_CHIP);
+        draw_text_center(ui, audit, 0, TG_FONT_SMALL, bp, badge, bcol);
+
+        /* 3 profile pills [1] [2] [3] */
+        int pcnt = is_pid ? MSP_PID_PROFILE_COUNT : MSP_RATE_PROFILE_COUNT;
+        int pw = 46, ph = 38, pgap = 8;
+        int total_pw = pcnt * pw + (pcnt - 1) * pgap;
+        int px0 = bp.x - 16 - total_pw;
+        int py0 = r.y + (r.h - ph) / 2;
+        uint8_t active_idx = is_pid ? app->status.pid_profile : app->status.rate_profile;
+        uint8_t shown_idx  = ed ? app->profile_edit_idx : active_idx;
+        for (int k = 0; k < pcnt; k++) {
+            rect_t pill = { px0 + k * (pw + pgap), py0, pw, ph };
+            int is_on = app->connected && app->status.valid && ((uint8_t)k == shown_idx);
+            uint32_t pbg = is_on ? (ed ? C_ACCENT : C_ACCENT_DEEP) : C_SURFACE;
+            uint32_t pfg = is_on ? (ed ? C_ACCENT_INK : C_ACCENT) : C_MUTED;
+            tg_ui_rect(ui, pill.x, pill.y, pill.w, pill.h, 10, pbg);
+            if (is_on) tg_ui_outline(ui, pill.x, pill.y, pill.w, pill.h, 10, ed ? 2 : 1, ed ? C_TEXT : C_ACCENT);
+            else tg_ui_outline(ui, pill.x, pill.y, pill.w, pill.h, 10, 1, 0x18ffffffu);
+            char num[8];
+            snprintf(num, sizeof num, "%d", k + 1);
+            draw_text_center(ui, audit, 0, TG_FONT_SMALL, pill, num, pfg);
+        }
+
+        char htxt[128];
+        if (!app->connected) {
+            snprintf(htxt, sizeof htxt, "%s · Connect FC over USB",
+                     is_pid ? "PID Profile" : "Rate Profile");
+        } else if (is_pid) {
+            snprintf(htxt, sizeof htxt, "PID Profile · Roll / Pitch / Yaw (0..250)");
+        } else {
+            snprintf(htxt, sizeof htxt, "Rate Profile · %s rates",
+                     msp_rates_type_name(app->rc_edit.rates_type));
+        }
+        int lx = pchip.x + pchip.w + 18;
+        draw_text_left(ui, audit, 0, TG_FONT_SMALL, lx, r.y + (r.h - smh) / 2,
+                       px0 - lx - 16, r, htxt, sel ? C_TEXT : C_MUTED);
+    }
+
+    /* 9 parameter rows (rows 1..9: 3 axes x 3 params) */
+    int ry = is_pid ? top + 56 : top + 52;
+    int rh = is_pid ? 49 : 42;
+    int rg = is_pid ? 5 : 3;
     for (int i = 0; i < 9; i++) {
         int axis = i / 3;
         int col  = i % 3;
         rect_t r = { IX, ry + i * (rh + rg), IW, rh };
-        int sel = (app->sel[tab] == i);
+        int sel = (app->sel[tab] == i + 1);
         int ed  = sel && app->editing;
         draw_row_shell(ui, r, sel, ed, 0);
 
@@ -1342,30 +1591,29 @@ static void render_param_grid_tab(tg_ui *ui, const bf_app *app, bf_ui_audit *aud
     }
 
     if (is_pid) {
-        /* Row 9: Apply to RAM, Row 10: Save to EEPROM */
-        int ay = ry + 9 * (rh + rg) + 10;
-        const char *act_labels[2] = {
-            "Apply PID (MSP_SET_PID)",
-            "Save to EEPROM (MSP_EEPROM_WRITE)",
+        /* Rows 10 & 11: Side-by-side Apply PID and Save to EEPROM buttons */
+        int ay = ry + 9 * (rh + rg) + 12;
+        int bw_act = (IW - 16) / 2;
+        const struct { int idx; const char *label; const char *tag; } pacts[2] = {
+            { BF_PID_ROW_APPLY, "Apply PID",      "OK"   },
+            { BF_PID_ROW_SAVE,  "Save to EEPROM", "SAVE" },
         };
-        const char *act_tags[2] = { "OK", "SAVE" };
         for (int j = 0; j < 2; j++) {
-            int idx = 9 + j;
-            rect_t r = { IX, ay + j * 66, IW, 58 };
-            int sel = (app->sel[tab] == idx);
+            rect_t r = { IX + j * (bw_act + 16), ay, bw_act, 62 };
+            int sel = (app->sel[tab] == pacts[j].idx);
             draw_row_shell(ui, r, sel, 0, 0);
             if (j == 1 && dirty && !sel) tg_ui_outline(ui, r.x, r.y, r.w, r.h, 14, 2, C_AMBER);
             uint32_t fg = (app->connected && !app->status.armed) ? C_TEXT : C_MUTED;
             uint32_t tc = (app->connected && !app->status.armed) ? (sel ? C_ACCENT : C_MUTED) : C_MUTED;
             draw_text_left(ui, audit, 0, sel ? TG_FONT_STRONG : TG_FONT_BODY,
-                           r.x + 24, r.y + (r.h - sh) / 2, r.w - 180, r, act_labels[j], fg);
+                           r.x + 24, r.y + (r.h - sh) / 2, r.w - 150, r, pacts[j].label, fg);
             draw_text_right(ui, audit, 0, TG_FONT_STRONG, r.x + r.w - 24, r.y + (r.h - sh) / 2,
-                            130, r, act_tags[j], tc);
+                            110, r, pacts[j].tag, tc);
         }
         return;
     }
 
-    /* Rates tab: Throttle Limit block (rows 9 & 10) below Roll/Pitch/Yaw */
+    /* Rates tab: Throttle Limit block (rows 10 & 11) below Roll/Pitch/Yaw */
     int sep_y = ry + 9 * (rh + rg) + 3;
     tg_ui_rect(ui, IX, sep_y, IW, 1, 0, C_LINE);
 
@@ -1375,7 +1623,7 @@ static void render_param_grid_tab(tg_ui *ui, const bf_app *app, bf_ui_audit *aud
     int has_tl = loaded && app->rc_edit.has_throttle_limit;
     int tl_active = has_tl && app->rc_edit.throttle_limit_type != MSP_THR_LIMIT_OFF;
 
-    /* Row 9: Throttle Limit type (Off / Scale / Clip) */
+    /* Row 10: Throttle Limit type (Off / Scale / Clip) */
     {
         rect_t r = { IX, ty, IW, trh };
         int sel = (app->sel[BF_TAB_RATES] == BF_RATES_ROW_THR_TYPE);
@@ -1402,7 +1650,7 @@ static void render_param_grid_tab(tg_ui *ui, const bf_app *app, bf_ui_audit *aud
                         240, r, vbuf, vcol);
     }
 
-    /* Row 10: Limit Percent (1..100%, dimmed & inactive when Throttle Limit is Off) */
+    /* Row 11: Limit Percent (1..100%, dimmed & inactive when Throttle Limit is Off) */
     {
         rect_t r = { IX, ty + trh + trg, IW, trh };
         int sel = (app->sel[BF_TAB_RATES] == BF_RATES_ROW_THR_PCT);
@@ -1452,7 +1700,7 @@ static void render_param_grid_tab(tg_ui *ui, const bf_app *app, bf_ui_audit *aud
                         val_area, r, vbuf, vcol);
     }
 
-    /* Rows 11 & 12: Side-by-side Apply Rates and Save to EEPROM buttons (zero scroll) */
+    /* Rows 12 & 13: Side-by-side Apply Rates and Save to EEPROM buttons (zero scroll) */
     int ay = ty + 2 * trh + trg + 12;
     int bw_act = (IW - 16) / 2;
     const struct { int idx; const char *label; const char *tag; } racts[2] = {
@@ -1473,8 +1721,111 @@ static void render_param_grid_tab(tg_ui *ui, const bf_app *app, bf_ui_audit *aud
     }
 }
 
+static void render_battery_tab(tg_ui *ui, const bf_app *app, bf_ui_audit *audit) {
+    int top = BF_CARD_Y + 218;
+    int sh  = tg_ui_line_height(ui, TG_FONT_STRONG);
+    int mh  = tg_ui_line_height(ui, TG_FONT_MONO);
+    int loaded = app->connected && app->bat_edit.valid;
+
+    /* Summary bar */
+    rect_t sum = { IX, top, IW, 62 };
+    tg_ui_rect(ui, sum.x, sum.y, sum.w, sum.h, 14, C_SURFACE);
+    tg_ui_outline(ui, sum.x, sum.y, sum.w, sum.h, 14, 1, C_CARD_EDGE);
+    char sum_txt[128];
+    if (loaded) {
+        snprintf(sum_txt, sizeof sum_txt, "Cells: %u.%02u / %u.%02u / %u.%02u V · %u mAh · V:%s I:%s",
+                 (unsigned)(app->bat_edit.vbat_min_cell_cv / 100u),
+                 (unsigned)(app->bat_edit.vbat_min_cell_cv % 100u),
+                 (unsigned)(app->bat_edit.vbat_warn_cell_cv / 100u),
+                 (unsigned)(app->bat_edit.vbat_warn_cell_cv % 100u),
+                 (unsigned)(app->bat_edit.vbat_max_cell_cv / 100u),
+                 (unsigned)(app->bat_edit.vbat_max_cell_cv % 100u),
+                 (unsigned)app->bat_edit.capacity_mah,
+                 msp_voltage_meter_source_name(app->bat_edit.voltage_meter_source),
+                 msp_current_meter_source_name(app->bat_edit.current_meter_source));
+    } else if (app->connected) {
+        snprintf(sum_txt, sizeof sum_txt, "Battery configuration unavailable on this flight controller");
+    } else {
+        snprintf(sum_txt, sizeof sum_txt, "Connect FC over USB to read and edit Battery Config");
+    }
+    const char *badge = !app->connected ? "OFFLINE" : app->bat_dirty ? "MODIFIED" : "SYNCED";
+    uint32_t bcol = !app->connected ? C_MUTED : app->bat_dirty ? C_AMBER : C_OK_GREEN;
+    int bw = tg_ui_text_width(ui, TG_FONT_SMALL, badge) + 28;
+    rect_t bp = { sum.x + sum.w - 16 - bw, sum.y + (sum.h - 38) / 2, bw, 38 };
+    tg_ui_rect(ui, bp.x, bp.y, bp.w, bp.h, 19, C_CHIP);
+    draw_text_center(ui, audit, 0, TG_FONT_SMALL, bp, badge, bcol);
+    draw_text_left(ui, audit, 0, TG_FONT_MONO, sum.x + 20, sum.y + (sum.h - mh) / 2,
+                   bp.x - sum.x - 36, sum, sum_txt, C_TEXT);
+
+    char v_min[32], v_warn[32], v_max[32], v_cap[32];
+    if (loaded) {
+        snprintf(v_min, sizeof v_min, "‹ %u.%02u V ›",
+                 (unsigned)(app->bat_edit.vbat_min_cell_cv / 100u),
+                 (unsigned)(app->bat_edit.vbat_min_cell_cv % 100u));
+        snprintf(v_warn, sizeof v_warn, "‹ %u.%02u V ›",
+                 (unsigned)(app->bat_edit.vbat_warn_cell_cv / 100u),
+                 (unsigned)(app->bat_edit.vbat_warn_cell_cv % 100u));
+        snprintf(v_max, sizeof v_max, "‹ %u.%02u V ›",
+                 (unsigned)(app->bat_edit.vbat_max_cell_cv / 100u),
+                 (unsigned)(app->bat_edit.vbat_max_cell_cv % 100u));
+        snprintf(v_cap, sizeof v_cap, "‹ %u mAh ›", (unsigned)app->bat_edit.capacity_mah);
+    } else {
+        snprintf(v_min, sizeof v_min, "-");
+        snprintf(v_warn, sizeof v_warn, "-");
+        snprintf(v_max, sizeof v_max, "-");
+        snprintf(v_cap, sizeof v_cap, "-");
+    }
+
+    const char *labels[BF_BATTERY_ROWS] = {
+        "Min Cell Voltage (Critical)",
+        "Warning Cell Voltage",
+        "Max Cell Voltage (Full)",
+        "Battery Capacity (mAh)",
+        "Apply Battery (MSP_SET_BATTERY_CONFIG)",
+        "Save to EEPROM (MSP_EEPROM_WRITE)",
+    };
+    const char *vals[BF_BATTERY_ROWS] = { v_min, v_warn, v_max, v_cap, "OK", "SAVE" };
+
+    int ry = top + 76;
+    int rh = 78;
+    int rg = 10;
+    for (int i = 0; i < BF_BATTERY_ROWS; i++) {
+        rect_t r = { IX, ry + i * (rh + rg), IW, rh };
+        int sel = (app->sel[BF_TAB_BATTERY] == i);
+        int ed  = sel && app->editing;
+        int is_save = (i == BF_BAT_ROW_SAVE);
+        draw_row_shell(ui, r, sel, ed, 0);
+        if (is_save && app->bat_dirty && !sel)
+            tg_ui_outline(ui, r.x, r.y, r.w, r.h, 14, 2, C_AMBER);
+
+        uint32_t vcol = ed ? C_ACCENT : sel ? C_ACCENT : C_TEXT;
+        if (i == BF_BAT_ROW_MIN_CELL && loaded && !ed) vcol = C_DANGER;
+        else if (i == BF_BAT_ROW_WARN_CELL && loaded && !ed) vcol = C_AMBER;
+        else if (i == BF_BAT_ROW_MAX_CELL && loaded && !ed) vcol = C_OK_GREEN;
+        if (i >= BF_BAT_ROW_APPLY && (!app->connected || app->status.armed)) vcol = C_MUTED;
+
+        int vw = tg_ui_text_width(ui, TG_FONT_STRONG, vals[i]);
+        int val_max = 360;
+        if (vw > val_max) vw = val_max;
+        if (i < BF_BAT_ROW_APPLY) {
+            rect_t pill = { r.x + r.w - 22 - (vw + 36), r.y + (r.h - 52) / 2, vw + 36, 52 };
+            tg_ui_rect(ui, pill.x, pill.y, pill.w, pill.h, 12, ed ? C_ACCENT : C_CHIP);
+            if (ed) tg_ui_outline(ui, pill.x, pill.y, pill.w, pill.h, 12, 2, C_TEXT);
+            draw_text_center(ui, audit, 0, TG_FONT_STRONG, pill, vals[i], ed ? C_ACCENT_INK : vcol);
+            draw_text_left(ui, audit, 0, sel ? TG_FONT_STRONG : TG_FONT_BODY,
+                           r.x + 24, r.y + (r.h - sh) / 2, pill.x - r.x - 40, r, labels[i], C_TEXT);
+        } else {
+            draw_text_right(ui, audit, 0, TG_FONT_STRONG, r.x + r.w - 24, r.y + (r.h - sh) / 2,
+                            180, r, vals[i], vcol);
+            draw_text_left(ui, audit, 0, sel ? TG_FONT_STRONG : TG_FONT_BODY,
+                           r.x + 24, r.y + (r.h - sh) / 2, r.w - 220, r, labels[i],
+                           (app->connected && !app->status.armed) ? C_TEXT : C_MUTED);
+        }
+    }
+}
+
 static void render_actions_tab(tg_ui *ui, const bf_app *app, bf_ui_audit *audit) {
-    int top = BF_CARD_Y + 226;
+    int top = BF_CARD_Y + 218;
     int sh  = tg_ui_line_height(ui, TG_FONT_STRONG);
     int smh = tg_ui_line_height(ui, TG_FONT_SMALL);
 
@@ -1485,12 +1836,13 @@ static void render_actions_tab(tg_ui *ui, const bf_app *app, bf_ui_audit *audit)
         int danger;
     } acts[BF_ACTIONS_ROWS] = {
         { "Save to EEPROM", "Persist active RAM configuration to FC flash (MSP_EEPROM_WRITE)", "CONFIRM", 0 },
+        { "Calibrate Acc",  "Level accelerometer on a flat surface (MSP_ACC_CALIBRATION)",     "CALIB",   0 },
         { "Reboot FC",      "Restart Betaflight firmware cleanly (MSP_REBOOT)",                  "CONFIRM", 1 },
         { "Enter DFU",      "Reboot STM32 into ROM bootloader / DFU mode (MSP_REBOOT_ROM)",      "DFU",     1 },
     };
 
-    int rh = 120;
-    int rg = 18;
+    int rh = 110;
+    int rg = 12;
     for (int i = 0; i < BF_ACTIONS_ROWS; i++) {
         rect_t r = { IX, top + i * (rh + rg), IW, rh };
         int sel = (app->sel[BF_TAB_ACTIONS] == i);
@@ -1502,20 +1854,20 @@ static void render_actions_tab(tg_ui *ui, const bf_app *app, bf_ui_audit *audit)
             ? C_MUTED
             : (acts[i].danger ? C_DANGER : C_ACCENT);
         int tag_w = 180;
-        draw_text_left(ui, audit, 0, TG_FONT_STRONG, r.x + 26, r.y + 16, r.w - tag_w - 52, r, acts[i].title, tcol);
-        draw_text_left(ui, audit, 0, TG_FONT_SMALL,  r.x + 26, r.y + 70, r.w - tag_w - 52, r, acts[i].detail, C_MUTED);
+        draw_text_left(ui, audit, 0, TG_FONT_STRONG, r.x + 26, r.y + 12, r.w - tag_w - 52, r, acts[i].title, tcol);
+        draw_text_left(ui, audit, 0, TG_FONT_SMALL,  r.x + 26, r.y + 62, r.w - tag_w - 52, r, acts[i].detail, C_MUTED);
         draw_text_right(ui, audit, 0, TG_FONT_STRONG, r.x + r.w - 26, r.y + (r.h - sh) / 2, tag_w, r, acts[i].tag, bcol);
     }
 
     /* Safety explanation panel */
-    rect_t box = { IX, top + BF_ACTIONS_ROWS * (rh + rg) + 12, IW, 140 };
+    rect_t box = { IX, top + BF_ACTIONS_ROWS * (rh + rg) + 2, IW, 148 };
     tg_ui_rect(ui, box.x, box.y, box.w, box.h, 16, C_SURFACE);
     tg_ui_outline(ui, box.x, box.y, box.w, box.h, 16, 1, C_CARD_EDGE);
-    draw_text_left(ui, audit, 0, TG_FONT_SMALL, box.x + 24, box.y + 18, box.w - 48, box,
+    draw_text_left(ui, audit, 0, TG_FONT_SMALL, box.x + 24, box.y + 16, box.w - 48, box,
                    "SAFETY INTERLOCK", C_ACCENT);
-    draw_text_left(ui, audit, 0, TG_FONT_SMALL, box.x + 24, box.y + 58, box.w - 48, box,
-                   "All SET_*, EEPROM_WRITE, Reboot and DFU commands are blocked if the quad is ARMED.", C_TEXT);
-    draw_text_left(ui, audit, 0, TG_FONT_SMALL, box.x + 24, box.y + 98, box.w - 48, box,
+    draw_text_left(ui, audit, 0, TG_FONT_SMALL, box.x + 24, box.y + 56, box.w - 48, box,
+                   "All SET_*, Profile, Calibrate, EEPROM, Reboot and DFU commands are blocked if ARMED.", C_TEXT);
+    draw_text_left(ui, audit, 0, TG_FONT_SMALL, box.x + 24, box.y + 96, box.w - 48, box,
                    "Selecting any action opens a dedicated confirmation dialog before transmitting.", C_MUTED);
     (void)smh;
 }
@@ -1525,18 +1877,29 @@ static void render_footer(tg_ui *ui, const bf_app *app, bf_ui_audit *audit, int 
     tg_ui_rect(ui, IX, y, IW, 1, 0, C_LINE);
     rect_t bar = { IX, y + 10, IW, 42 };
     int smh = tg_ui_line_height(ui, TG_FONT_SMALL);
+    int row = app->sel[app->tab];
+    int is_profile_row = (app->tab == BF_TAB_RATES && row == BF_RATES_ROW_PROFILE) ||
+                         (app->tab == BF_TAB_PID && row == BF_PID_ROW_PROFILE);
     const char *hint = app->name_editing
         ? "NAME EDITOR: LEFT/RIGHT Position   ·   UP/DOWN Character   ·   OK Done   ·   BACK Cancel"
         : app->confirm_kind != BF_CONFIRM_NONE
             ? "LEFT/RIGHT Choose   ·   OK Confirm   ·   BACK Cancel"
             : app->editing
-                ? (app->tab == BF_TAB_VTX
-                    ? "EDITING: LEFT/RIGHT Change value   ·   OK Done   ·   BACK Cancel"
-                    : (app->tab == BF_TAB_RATES && app->sel[BF_TAB_RATES] == BF_RATES_ROW_THR_TYPE)
-                        ? "EDITING: LEFT/RIGHT Off / Scale / Clip   ·   OK Done   ·   BACK Cancel"
-                        : (app->tab == BF_TAB_RATES && app->sel[BF_TAB_RATES] == BF_RATES_ROW_THR_PCT)
-                            ? "EDITING: LEFT/RIGHT +/-1%   ·   UP/DOWN +/-5%   ·   OK Done   ·   BACK Cancel"
-                            : "EDITING: LEFT/RIGHT +/-1   ·   UP/DOWN +/-10   ·   OK Done   ·   BACK Cancel")
+                ? (is_profile_row
+                    ? "PROFILE: LEFT/RIGHT Select 1 - 3   ·   OK Switch Profile   ·   BACK Cancel"
+                    : app->tab == BF_TAB_VTX
+                        ? "EDITING: LEFT/RIGHT Change value   ·   OK Done   ·   BACK Cancel"
+                        : (app->tab == BF_TAB_RATES && row == BF_RATES_ROW_THR_TYPE)
+                            ? "EDITING: LEFT/RIGHT Off / Scale / Clip   ·   OK Done   ·   BACK Cancel"
+                            : (app->tab == BF_TAB_RATES && row == BF_RATES_ROW_THR_PCT)
+                                ? "EDITING: LEFT/RIGHT +/-1%   ·   UP/DOWN +/-5%   ·   OK Done   ·   BACK Cancel"
+                                : (app->tab == BF_TAB_BATTERY && row == BF_BAT_ROW_CAPACITY)
+                                    ? "EDITING: LEFT/RIGHT +/-10 mAh   ·   UP/DOWN +/-100 mAh   ·   OK Done   ·   BACK Cancel"
+                                    : app->tab == BF_TAB_BATTERY
+                                        ? (app->bat_edit.has_16bit_voltage
+                                            ? "EDITING: LEFT/RIGHT +/-0.01 V   ·   UP/DOWN +/-0.10 V   ·   OK Done   ·   BACK Cancel"
+                                            : "EDITING: LEFT/RIGHT +/-0.10 V   ·   OK Done   ·   BACK Cancel")
+                                        : "EDITING: LEFT/RIGHT +/-1   ·   UP/DOWN +/-10   ·   OK Done   ·   BACK Cancel")
                 : "LEFT/RIGHT Tabs   ·   UP/DOWN Row   ·   OK Edit / Apply   ·   BACK Exit";
     int accent = app->editing || app->name_editing || app->confirm_kind != BF_CONFIRM_NONE;
     draw_text_left(ui, audit, layer, TG_FONT_SMALL, bar.x, bar.y + (bar.h - smh) / 2, bar.w, bar,
@@ -1614,7 +1977,7 @@ static void render_confirm_modal(tg_ui *ui, const bf_app *app, bf_ui_audit *audi
 
     int mw = 840, mh = 380;
     rect_t m = { BF_CARD_X + (BF_CARD_W - mw) / 2, BF_CARD_Y + (BF_CARD_H - mh) / 2, mw, mh };
-    int danger = app->confirm_kind != BF_CONFIRM_EEPROM;
+    int danger = app->confirm_kind == BF_CONFIRM_REBOOT || app->confirm_kind == BF_CONFIRM_DFU;
     tg_ui_rect(ui, m.x, m.y, m.w, m.h, 28, C_CARD);
     tg_ui_outline(ui, m.x, m.y, m.w, m.h, 28, 2, danger ? C_DANGER : C_ACCENT);
 
@@ -1627,6 +1990,11 @@ static void render_confirm_modal(tg_ui *ui, const bf_app *app, bf_ui_audit *audi
         line1  = "Write current Betaflight RAM configuration to FC flash.";
         line2  = "Keep props off and ensure the aircraft remains disarmed.";
         ok_lbl = "Save EEPROM";
+    } else if (app->confirm_kind == BF_CONFIRM_ACC_CALIB) {
+        title  = "Calibrate Accelerometer?";
+        line1  = "Place quad on a flat, level surface and keep it completely still.";
+        line2  = "Sends MSP_ACC_CALIBRATION (205). Blocked if ARMED.";
+        ok_lbl = "Calibrate";
     } else if (app->confirm_kind == BF_CONFIRM_REBOOT) {
         title  = "Reboot Flight Controller?";
         line1  = "Send MSP_REBOOT to restart Betaflight firmware now.";
@@ -1683,6 +2051,7 @@ void bf_ui_render(tg_ui *ui, const bf_app *app, bf_ui_audit *audit) {
     case BF_TAB_VTX:     render_vtx_tab(ui, app, audit); break;
     case BF_TAB_RATES:   render_param_grid_tab(ui, app, audit, 0); break;
     case BF_TAB_PID:     render_param_grid_tab(ui, app, audit, 1); break;
+    case BF_TAB_BATTERY: render_battery_tab(ui, app, audit); break;
     case BF_TAB_ACTIONS: render_actions_tab(ui, app, audit); break;
     default: break;
     }

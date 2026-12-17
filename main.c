@@ -44,6 +44,12 @@ int main(void) {
             dirty = 0;
         }
 
+        if (app.acc_calib_pending) {
+            now = tgc_mono_ms();
+            if (bf_app_run_pending(&app, now)) dirty = 1;
+            continue;
+        }
+
         int key = tg_ui_key(ui, LOOP_WAIT_MS);
         now = tgc_mono_ms();
         if (key != TG_UI_NONE) {

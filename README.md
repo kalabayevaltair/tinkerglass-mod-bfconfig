@@ -1,6 +1,6 @@
 # BF Configurator (`bfconfig`)
 
-Native Betaflight MSP v1 configurator for **DJI Goggles 3** (`tinkerglass` schema-3 mod, `v0.1.2`).
+Native Betaflight MSP v1 configurator for **DJI Goggles 3** (`tinkerglass` schema-3 mod, `v0.2.0`).
 
 > **Status:** **Alpha / host-tested via mock FC + ASan/UBSan (awaiting live USB-C OTG test on Goggles 3).**
 > Always remove propellers before connecting a flight controller over USB or changing configuration.
@@ -13,35 +13,40 @@ Runs as a lightweight standalone C binary using `tg_ui` (popup card over `core.d
 |---|---|
 | ![Status Connected](screenshots/01-status-connected.png) | ![Status Armed](screenshots/02-status-armed.png) |
 
-| VTX Editing | Rates |
+| VTX Editing | Rates & Rate Profile (1–3) |
 |---|---|
 | ![VTX Editing](screenshots/03-vtx-editing.png) | ![Rates](screenshots/04-rates.png) |
 
-| PID | Pilot / Craft Name Editor |
+| PID & PID Profile (1–3) | Battery Config |
 |---|---|
-| ![PID](screenshots/05-pid.png) | ![Name Editor](screenshots/08-edit-name.png) |
+| ![PID](screenshots/05-pid.png) | ![Battery Config](screenshots/09-battery.png) |
 
-| Actions | DFU Confirmation |
+| Pilot / Craft Name Editor | Actions |
 |---|---|
-| ![Actions](screenshots/06-actions.png) | ![DFU Confirmation](screenshots/07-confirm-dfu.png) |
+| ![Name Editor](screenshots/08-edit-name.png) | ![Actions](screenshots/06-actions.png) |
 
-## Features (`v0.1.2`)
+| Calibrate Acc Confirmation | DFU Confirmation |
+|---|---|
+| ![Calibrate Acc](screenshots/10-confirm-acc.png) | ![DFU Confirmation](screenshots/07-confirm-dfu.png) |
+
+## Features (`v0.2.0`)
 
 - **Status & Pilot / Craft Name:** serial port state (`Waiting for USB FC…` / `Connected`), Betaflight variant/version/API & board target (`MSP_API_VERSION`, `MSP_FC_VARIANT`, `MSP_FC_VERSION`, `MSP_BOARD_INFO`), battery voltage/current/mAh/RSSI (`MSP_ANALOG`), CPU load & active profiles, decoded arming disable flags (`MSP_STATUS_EX` with `MSP_STATUS` fallback), plus a 16-character **Pilot / Craft Name** editor (`MSP_NAME` / `MSP_SET_NAME`) with explicit `Save Name (EEPROM)`.
 - **VTX:** read and edit band (`A/B/E/F/R`), channel (`1–8`), power level, and Pit Mode (`MSP_VTX_CONFIG` / `MSP_SET_VTX_CONFIG`, preserving the FC's VTX table untouched) with explicit `Apply` and `Save to EEPROM` (`MSP_EEPROM_WRITE`).
-- **Rates & Throttle Limit:** Roll / Pitch / Yaw `RC Rate`, `Super Rate`, `Expo` plus **Throttle Limit** (`Off` / `Scale` / `Clip`, `1–100%` with `±1%` on `LEFT/RIGHT` and `±5%` on `UP/DOWN`) via `MSP_RC_TUNING` / `MSP_SET_RC_TUNING` (API 1.42+), preserving untouched TPA, throttle mid/expo, and rate-limit fields verbatim.
-- **PID:** Roll / Pitch / Yaw `P`, `I`, `D` (`MSP_PID` / `MSP_SET_PID`), preserving non-RPY PID slots verbatim.
-- **Actions:** `Save to EEPROM`, `Reboot FC`, and `Enter DFU` — each gated by a dedicated confirmation dialog (defaulting to `Cancel` for `Reboot FC` and `Enter DFU`).
-- **ARMED Write-Lock Safety Interlock:** every `SET_*`, `MSP_EEPROM_WRITE`, and `MSP_REBOOT` (firmware or DFU) freshly queries FC arming status right before sending on the wire and fails closed (`Blocked: FC is ARMED`) if the aircraft is armed or status cannot be verified.
+- **Rates, Rate Profile (1–3) & Throttle Limit:** inline **Rate Profile** switcher (`1–3` via `MSP_SELECT_SETTING` with `0x80 | idx` and automatic telemetry reload), Roll / Pitch / Yaw `RC Rate`, `Super Rate`, `Expo`, plus **Throttle Limit** (`Off` / `Scale` / `Clip`, `1–100%` with `±1%` on `LEFT/RIGHT` and `±5%` on `UP/DOWN`) via `MSP_RC_TUNING` / `MSP_SET_RC_TUNING` (API 1.42+), preserving untouched TPA, throttle mid/expo, and rate-limit fields verbatim.
+- **PID & PID Profile (1–3):** inline **PID Profile** switcher (`1–3` via `MSP_SELECT_SETTING` with automatic reload of active PID/Rates/Status) and Roll / Pitch / Yaw `P`, `I`, `D` (`MSP_PID` / `MSP_SET_PID`), preserving non-RPY PID slots verbatim.
+- **Battery Config:** read and edit **Min / Warning / Max Cell Voltage** (16-bit `0.01 V` precision on API 1.41+ with legacy 0.1 V fallback) and **Battery Capacity (`mAh`)** via `MSP_BATTERY_CONFIG` (`32`) / `MSP_SET_BATTERY_CONFIG` (`33`), preserving untouched meter sources (`voltage_meter_source` / `current_meter_source`) and trailing fields verbatim, with `MODIFIED` indicator and explicit `Apply` / `Save to EEPROM`.
+- **Actions:** `Save to EEPROM`, **`Calibrate Acc`** (`MSP_ACC_CALIBRATION` cmd `205`, with level-quad confirmation modal and live `Keep quad level…` → `Done` / error status), `Reboot FC`, and `Enter DFU` — each gated by a dedicated confirmation dialog.
+- **ARMED Write-Lock Safety Interlock:** every `SET_*`, `MSP_SELECT_SETTING`, `MSP_ACC_CALIBRATION`, `MSP_EEPROM_WRITE`, and `MSP_REBOOT` (firmware or DFU) freshly queries FC arming status (`MSP_STATUS_EX` / `MSP_STATUS`) right before sending on the wire and fails closed (`Blocked: FC is ARMED`) if the aircraft is armed or status cannot be verified.
 - **Non-blocking USB Serial Transport:** auto-probes `/dev/ttyACM0..3` and `/dev/ttyUSB0..3` (or `BFCONFIG_PORT` override for testing) at `115200 8N1 raw`, recovers cleanly from corrupted/truncated MSP frames, and detects cable unplug (`ENODEV`/`EIO`/`EPIPE`/`POLLHUP`) with automatic reconnect.
 
 ## 5-Way Joystick Controls
 
 | Input | Browse Mode | Edit Mode | Name Editor Modal | Confirmation Dialog |
 |---|---|---|---|---|
-| `LEFT` / `RIGHT` | Switch tabs (`Status` / `VTX` / `Rates` / `PID` / `Actions`) | Adjust value (`-1` / `+1`) | Move cursor (`1..16`) | Switch `Confirm` / `Cancel` |
-| `UP` / `DOWN` | Select row | Coarse adjust (`±5%` on Throttle Limit %, `±10` on Rates/PID) | Step character (`A–Z`, `0–9`, `-_.`, `a–z`, space) | — |
-| `OK` | Edit row / Open Name Editor / Toggle Pit Mode / Apply | Commit edit locally | Accept name locally | Execute selected button |
+| `LEFT` / `RIGHT` | Switch tabs (`Status` / `VTX` / `Rates` / `PID` / `Battery` / `Actions`) | Adjust value (`-1` / `+1`; `±0.01 V` / `±10 mAh` on Battery; select Profile `1–3`) | Move cursor (`1..16`) | Switch `Confirm` / `Cancel` |
+| `UP` / `DOWN` | Select row | Coarse adjust (`±5%` on Throttle Limit %, `±0.10 V` / `±100 mAh` on Battery, `±10` on Rates/PID) | Step character (`A–Z`, `0–9`, `-_.`, `a–z`, space) | — |
+| `OK` | Edit row / Open Name Editor / Toggle Pit Mode / Apply | Commit edit locally (or switch Profile) | Accept name locally | Execute selected button |
 | `BACK` | Exit app | Cancel edit & restore previous value | Cancel name edit | Cancel dialog |
 
 ## Installation

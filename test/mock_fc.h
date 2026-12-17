@@ -40,7 +40,9 @@ typedef struct {
     uint16_t cpu_load;
     uint16_t cycle_time_us;
     uint8_t pid_profile;
+    uint8_t pid_profile_eeprom;
     uint8_t rate_profile;
+    uint8_t rate_profile_eeprom;
 
     uint16_t vbat_cv;
     uint16_t mah_drawn;
@@ -54,14 +56,18 @@ typedef struct {
     msp_vtx_config vtx_ram;
     msp_vtx_config vtx_eeprom;
 
-    uint8_t rc_ram[24];
-    uint8_t rc_eeprom[24];
+    uint8_t rc_ram[MSP_RATE_PROFILE_COUNT][24];
+    uint8_t rc_eeprom[MSP_RATE_PROFILE_COUNT][24];
 
-    uint8_t pid_ram[30];
-    uint8_t pid_eeprom[30];
+    uint8_t pid_ram[MSP_PID_PROFILE_COUNT][30];
+    uint8_t pid_eeprom[MSP_PID_PROFILE_COUNT][30];
+
+    uint8_t bat_ram[13];
+    uint8_t bat_eeprom[13];
 
     /* Fault injection flags */
     int reject_status_ex;
+    int reject_acc_calib;
     int inject_garbage_once;
     int inject_bad_crc_once;
     int inject_wrong_cmd_once;
@@ -71,9 +77,12 @@ typedef struct {
     /* Received command counters */
     int get_status_count;
     int set_name_count;
+    int set_bat_count;
     int set_vtx_count;
     int set_rc_tuning_count;
     int set_pid_count;
+    int select_setting_count;
+    int acc_calib_count;
     int eeprom_write_count;
     int reboot_count;
     int dfu_count;
@@ -91,6 +100,7 @@ void mock_fc_set_armed(mock_fc *fc, int armed);
 void mock_fc_set_arming_flags(mock_fc *fc, uint32_t flags);
 void mock_fc_set_vbat(mock_fc *fc, uint16_t vbat_cv);
 void mock_fc_set_reject_status_ex(mock_fc *fc, int reject);
+void mock_fc_set_reject_acc_calib(mock_fc *fc, int reject);
 void mock_fc_set_disconnect_on_reboot(mock_fc *fc, int on);
 
 #endif

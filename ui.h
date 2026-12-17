@@ -27,34 +27,57 @@ enum bf_tab {
     BF_TAB_VTX     = 1,
     BF_TAB_RATES   = 2,
     BF_TAB_PID     = 3,
-    BF_TAB_ACTIONS = 4,
-    BF_TAB_COUNT   = 5,
+    BF_TAB_BATTERY = 4,
+    BF_TAB_ACTIONS = 5,
+    BF_TAB_COUNT   = 6,
 };
 
 enum bf_confirm_kind {
-    BF_CONFIRM_NONE   = 0,
-    BF_CONFIRM_EEPROM = 1,
-    BF_CONFIRM_REBOOT = 2,
-    BF_CONFIRM_DFU    = 3,
+    BF_CONFIRM_NONE      = 0,
+    BF_CONFIRM_EEPROM    = 1,
+    BF_CONFIRM_ACC_CALIB = 2,
+    BF_CONFIRM_REBOOT    = 3,
+    BF_CONFIRM_DFU       = 4,
 };
 
 /* Row counts per tab. */
 #define BF_STATUS_ROWS  3
 #define BF_VTX_ROWS     6
-#define BF_RATES_ROWS   13
-#define BF_PID_ROWS     11
-#define BF_ACTIONS_ROWS 3
+#define BF_RATES_ROWS   14
+#define BF_PID_ROWS     12
+#define BF_BATTERY_ROWS 6
+#define BF_ACTIONS_ROWS 4
 
 /* Row indices on the Status tab. */
 #define BF_STATUS_ROW_NAME    0
 #define BF_STATUS_ROW_SAVE    1
 #define BF_STATUS_ROW_REFRESH 2
 
-/* Special row indices on the Rates tab (0..8 are Roll/Pitch/Yaw RC Rate, Super Rate, Expo). */
-#define BF_RATES_ROW_THR_TYPE 9
-#define BF_RATES_ROW_THR_PCT  10
-#define BF_RATES_ROW_APPLY    11
-#define BF_RATES_ROW_SAVE     12
+/* Row indices on the Rates tab (1..9 are Roll/Pitch/Yaw RC Rate, Super Rate, Expo). */
+#define BF_RATES_ROW_PROFILE  0
+#define BF_RATES_ROW_THR_TYPE 10
+#define BF_RATES_ROW_THR_PCT  11
+#define BF_RATES_ROW_APPLY    12
+#define BF_RATES_ROW_SAVE     13
+
+/* Row indices on the PID tab (1..9 are Roll/Pitch/Yaw P, I, D). */
+#define BF_PID_ROW_PROFILE 0
+#define BF_PID_ROW_APPLY   10
+#define BF_PID_ROW_SAVE    11
+
+/* Row indices on the Battery tab. */
+#define BF_BAT_ROW_MIN_CELL  0
+#define BF_BAT_ROW_WARN_CELL 1
+#define BF_BAT_ROW_MAX_CELL  2
+#define BF_BAT_ROW_CAPACITY  3
+#define BF_BAT_ROW_APPLY     4
+#define BF_BAT_ROW_SAVE      5
+
+/* Row indices on the Actions tab. */
+#define BF_ACTIONS_ROW_EEPROM    0
+#define BF_ACTIONS_ROW_ACC_CALIB 1
+#define BF_ACTIONS_ROW_REBOOT    2
+#define BF_ACTIONS_ROW_DFU       3
 
 typedef struct {
     msp_conn msp;
@@ -85,13 +108,19 @@ typedef struct {
     msp_pid_config pid_edit;
     int pid_dirty;
 
+    msp_battery_config bat_live;
+    msp_battery_config bat_edit;
+    int bat_dirty;
+
     int tab;
     int sel[BF_TAB_COUNT];
     int editing;
     int edit_orig;
+    uint8_t profile_edit_idx;
 
     int confirm_kind;
     int confirm_focus; /* 0 = Confirm, 1 = Cancel */
+    int acc_calib_pending;
 
     char notice[128];
     int notice_failed;
@@ -129,6 +158,7 @@ void bf_app_mark_disconnected(bf_app *app, const char *reason, int64_t now_ms);
 /* Connection and telemetry sync. Returns 1 if UI state changed, 0 otherwise. */
 int bf_app_try_connect(bf_app *app, int64_t now_ms);
 int bf_app_sync_all(bf_app *app, int64_t now_ms);
+int bf_app_run_pending(bf_app *app, int64_t now_ms);
 int bf_app_poll(bf_app *app, int64_t now_ms);
 
 /* Handle a 5-way joystick / Back / Exit key. Returns 1 if screen should redraw. */

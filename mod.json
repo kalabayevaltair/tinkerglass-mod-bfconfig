@@ -3,9 +3,9 @@
   "sdk": "^1.0.0",
   "id": "bfconfig",
   "name": "BF Configurator",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "summary": "Native Betaflight configurator over USB MSP for DJI Goggles 3.",
-  "description": "Connects directly to a Betaflight flight controller over USB serial (MSP v1 at 115200 8N1) using a lightweight native C UI driven by the goggles' 5-way joystick. Inspect FC version, battery voltage, and arming disable flags; edit Pilot / Craft Name (MSP_NAME / MSP_SET_NAME), VTX band/channel/power/Pit Mode, Rates, Throttle Limit (Off/Scale/Clip, 1-100%), and PIDs; and run EEPROM save, Reboot, or DFU with confirmation and an armed-state write interlock.",
+  "description": "Connects directly to a Betaflight flight controller over USB serial (MSP v1 at 115200 8N1) using a lightweight native C UI driven by the goggles' 5-way joystick. Inspect FC version, battery voltage, and arming disable flags; edit Pilot / Craft Name (MSP_NAME / MSP_SET_NAME), VTX band/channel/power/Pit Mode, Rates & Throttle Limit (Off/Scale/Clip, 1-100%), PIDs, active PID/Rate profiles (1-3 via MSP_SELECT_SETTING), and Battery Config (Min/Warn/Max cell V & Capacity mAh via MSP_BATTERY_CONFIG / MSP_SET_BATTERY_CONFIG); and run Accelerometer Calibration (MSP_ACC_CALIBRATION), EEPROM save, Reboot, or DFU with confirmation and an armed-state write interlock.",
   "authors": ["kalabayevaltair"],
   "license": "AGPL-3.0-or-later",
   "links": {
@@ -22,7 +22,7 @@
   "default": false,
   "capabilities": [
     "connects to a Betaflight flight controller over USB serial (/dev/ttyACM0..3, /dev/ttyUSB0..3) using MSP v1 at 115200 8N1",
-    "reads telemetry and modifies VTX, Rates, and PID settings, and triggers EEPROM save, FC reboot, or DFU with confirmation and an armed-state write interlock",
+    "reads telemetry and modifies Pilot Name, VTX, Rates, PID, active PID/Rate profiles, and Battery settings, and triggers Accelerometer Calibration, EEPROM save, FC reboot, or DFU with confirmation and an armed-state write interlock",
     "renders a popup UI through core.display and takes the 5-way joystick and Back button while open"
   ],
   "images": [
@@ -32,7 +32,9 @@
     "screenshots/03-vtx-editing.png",
     "screenshots/04-rates.png",
     "screenshots/05-pid.png",
+    "screenshots/09-battery.png",
     "screenshots/06-actions.png",
+    "screenshots/10-confirm-acc.png",
     "screenshots/07-confirm-dfu.png"
   ],
   "build": {

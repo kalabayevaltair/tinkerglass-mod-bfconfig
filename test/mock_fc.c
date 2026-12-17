@@ -151,6 +151,30 @@ static void handle_frame(mock_fc *fc, int fd, const msp_frame *req, int *drop_af
         olen = 0;
         break;
 
+    case MSP_BATTERY_CONFIG:
+        memcpy(out, fc->bat_ram, sizeof fc->bat_ram);
+        olen = (uint8_t)sizeof fc->bat_ram;
+        break;
+
+    case MSP_SET_BATTERY_CONFIG:
+        fc->set_bat_count++;
+        fc->total_write_cmds++;
+        if (req->len < 7) {
+            dir = MSP_DIR_ERROR;
+            break;
+        }
+        {
+            uint8_t n = req->len <= sizeof fc->bat_ram ? req->len : (uint8_t)sizeof fc->bat_ram;
+            memcpy(fc->bat_ram, req->payload, n);
+            if (req->len < 13) {
+                write_u16(fc->bat_ram + 7,  (uint16_t)req->payload[0] * 10u);
+                write_u16(fc->bat_ram + 9,  (uint16_t)req->payload[1] * 10u);
+                write_u16(fc->bat_ram + 11, (uint16_t)req->payload[2] * 10u);
+            }
+        }
+        olen = 0;
+        break;
+
     case MSP_STATUS_EX:
         fc->get_status_count++;
         if (fc->reject_status_ex) {
@@ -240,10 +264,12 @@ static void handle_frame(mock_fc *fc, int fd, const msp_frame *req, int *drop_af
         olen = 0;
         break;
 
-    case MSP_RC_TUNING:
-        memcpy(out, fc->rc_ram, sizeof fc->rc_ram);
-        olen = (uint8_t)sizeof fc->rc_ram;
+    case MSP_RC_TUNING: {
+        uint8_t rp = fc->rate_profile < MSP_RATE_PROFILE_COUNT ? fc->rate_profile : 0;
+        memcpy(out, fc->rc_ram[rp], sizeof fc->rc_ram[rp]);
+        olen = (uint8_t)sizeof fc->rc_ram[rp];
         break;
+    }
 
     case MSP_SET_RC_TUNING:
         fc->set_rc_tuning_count++;
@@ -253,16 +279,19 @@ static void handle_frame(mock_fc *fc, int fd, const msp_frame *req, int *drop_af
             break;
         }
         {
-            uint8_t n = req->len <= sizeof fc->rc_ram ? req->len : (uint8_t)sizeof fc->rc_ram;
-            memcpy(fc->rc_ram, req->payload, n);
+            uint8_t rp = fc->rate_profile < MSP_RATE_PROFILE_COUNT ? fc->rate_profile : 0;
+            uint8_t n = req->len <= sizeof fc->rc_ram[rp] ? req->len : (uint8_t)sizeof fc->rc_ram[rp];
+            memcpy(fc->rc_ram[rp], req->payload, n);
         }
         olen = 0;
         break;
 
-    case MSP_PID:
-        memcpy(out, fc->pid_ram, sizeof fc->pid_ram);
-        olen = (uint8_t)sizeof fc->pid_ram;
+    case MSP_PID: {
+        uint8_t pp = fc->pid_profile < MSP_PID_PROFILE_COUNT ? fc->pid_profile : 0;
+        memcpy(out, fc->pid_ram[pp], sizeof fc->pid_ram[pp]);
+        olen = (uint8_t)sizeof fc->pid_ram[pp];
         break;
+    }
 
     case MSP_SET_PID:
         fc->set_pid_count++;
@@ -272,9 +301,42 @@ static void handle_frame(mock_fc *fc, int fd, const msp_frame *req, int *drop_af
             break;
         }
         {
-            uint8_t n = req->len <= sizeof fc->pid_ram ? req->len : (uint8_t)sizeof fc->pid_ram;
-            memcpy(fc->pid_ram, req->payload, n);
+            uint8_t pp = fc->pid_profile < MSP_PID_PROFILE_COUNT ? fc->pid_profile : 0;
+            uint8_t n = req->len <= sizeof fc->pid_ram[pp] ? req->len : (uint8_t)sizeof fc->pid_ram[pp];
+            memcpy(fc->pid_ram[pp], req->payload, n);
         }
+        olen = 0;
+        break;
+
+    case MSP_SELECT_SETTING:
+        fc->select_setting_count++;
+        fc->total_write_cmds++;
+        if (req->len < 1) {
+            dir = MSP_DIR_ERROR;
+            break;
+        }
+        {
+            uint8_t v = req->payload[0];
+            if (v & MSP_RATEPROFILE_MASK) {
+                uint8_t idx = (uint8_t)(v & ~MSP_RATEPROFILE_MASK);
+                if (idx >= MSP_RATE_PROFILE_COUNT) dir = MSP_DIR_ERROR;
+                else fc->rate_profile = idx;
+            } else {
+                if (v >= MSP_PID_PROFILE_COUNT) dir = MSP_DIR_ERROR;
+                else fc->pid_profile = v;
+            }
+        }
+        olen = 0;
+        break;
+
+    case MSP_ACC_CALIBRATION:
+        fc->acc_calib_count++;
+        fc->total_write_cmds++;
+        if (fc->reject_acc_calib) {
+            dir = MSP_DIR_ERROR;
+            break;
+        }
+        fc->arming_disable_flags &= ~(1u << 23); /* clear ACC_CALIB flag */
         olen = 0;
         break;
 
@@ -283,8 +345,11 @@ static void handle_frame(mock_fc *fc, int fd, const msp_frame *req, int *drop_af
         fc->total_write_cmds++;
         snprintf(fc->name_eeprom, sizeof fc->name_eeprom, "%s", fc->name_ram);
         fc->vtx_eeprom = fc->vtx_ram;
+        fc->pid_profile_eeprom = fc->pid_profile;
+        fc->rate_profile_eeprom = fc->rate_profile;
         memcpy(fc->rc_eeprom, fc->rc_ram, sizeof fc->rc_ram);
         memcpy(fc->pid_eeprom, fc->pid_ram, sizeof fc->pid_ram);
+        memcpy(fc->bat_eeprom, fc->bat_ram, sizeof fc->bat_ram);
         olen = 0;
         break;
 
@@ -297,8 +362,11 @@ static void handle_frame(mock_fc *fc, int fd, const msp_frame *req, int *drop_af
             /* Firmware reboot discards unsaved RAM changes and reloads EEPROM. */
             snprintf(fc->name_ram, sizeof fc->name_ram, "%s", fc->name_eeprom);
             fc->vtx_ram = fc->vtx_eeprom;
+            fc->pid_profile = fc->pid_profile_eeprom;
+            fc->rate_profile = fc->rate_profile_eeprom;
             memcpy(fc->rc_ram, fc->rc_eeprom, sizeof fc->rc_ram);
             memcpy(fc->pid_ram, fc->pid_eeprom, sizeof fc->pid_ram);
+            memcpy(fc->bat_ram, fc->bat_eeprom, sizeof fc->bat_ram);
         }
         *drop_after = fc->disconnect_on_reboot;
         olen = 0;
@@ -465,7 +533,9 @@ void mock_fc_init(mock_fc *fc) {
     fc->cpu_load = 14;
     fc->cycle_time_us = 125;
     fc->pid_profile = 0;
+    fc->pid_profile_eeprom = 0;
     fc->rate_profile = 0;
+    fc->rate_profile_eeprom = 0;
 
     fc->vbat_cv = 1624; /* 16.24 V (4S LiPo) */
     fc->mah_drawn = 142;
@@ -493,39 +563,70 @@ void mock_fc_init(mock_fc *fc) {
     };
     fc->vtx_eeprom = fc->vtx_ram;
 
-    /* Betaflight 4.5 default-ish RC tuning (24 bytes) with sentinel untouched fields */
+    /* Betaflight 4.5 default-ish RC tuning (3 rate profiles x 24 bytes) with sentinel untouched fields */
     memset(fc->rc_ram, 0, sizeof fc->rc_ram);
-    fc->rc_ram[0]  = 100; /* Roll RC rate 1.00 */
-    fc->rc_ram[1]  = 10;  /* Roll expo 0.10 */
-    fc->rc_ram[2]  = 70;  /* Roll super rate 0.70 */
-    fc->rc_ram[3]  = 70;  /* Pitch super rate 0.70 */
-    fc->rc_ram[4]  = 65;  /* Yaw super rate 0.65 */
-    fc->rc_ram[5]  = 35;  /* dynThrPID (TPA sentinel) */
-    fc->rc_ram[6]  = 50;  /* thrMid sentinel */
-    fc->rc_ram[7]  = 20;  /* thrExpo sentinel */
-    write_u16(fc->rc_ram + 8, 1350); /* tpa_breakpoint sentinel */
-    fc->rc_ram[10] = 5;   /* Yaw expo 0.05 */
-    fc->rc_ram[11] = 100; /* Yaw RC rate 1.00 */
-    fc->rc_ram[12] = 100; /* Pitch RC rate 1.00 */
-    fc->rc_ram[13] = 10;  /* Pitch expo 0.10 */
-    fc->rc_ram[14] = 1;   /* throttle limit type sentinel */
-    fc->rc_ram[15] = 95;  /* throttle limit pct sentinel */
-    write_u16(fc->rc_ram + 16, 1998);
-    write_u16(fc->rc_ram + 18, 1998);
-    write_u16(fc->rc_ram + 20, 1998);
-    fc->rc_ram[22] = 0;   /* Betaflight rates */
-    fc->rc_ram[23] = 35;  /* throttle hover sentinel */
+    for (int p = 0; p < MSP_RATE_PROFILE_COUNT; p++) {
+        uint8_t *r = fc->rc_ram[p];
+        r[5]  = 35;  /* dynThrPID (TPA sentinel) */
+        r[6]  = 50;  /* thrMid sentinel */
+        r[7]  = 20;  /* thrExpo sentinel */
+        write_u16(r + 8, 1350); /* tpa_breakpoint sentinel */
+        write_u16(r + 16, 1998);
+        write_u16(r + 18, 1998);
+        write_u16(r + 20, 1998);
+        r[22] = 0;   /* Betaflight rates */
+        r[23] = 35;  /* throttle hover sentinel */
+    }
+    /* Rate Profile #1 (idx 0) */
+    fc->rc_ram[0][0]  = 100; fc->rc_ram[0][1]  = 10; fc->rc_ram[0][2]  = 70;
+    fc->rc_ram[0][3]  = 70;  fc->rc_ram[0][4]  = 65; fc->rc_ram[0][10] = 5;
+    fc->rc_ram[0][11] = 100; fc->rc_ram[0][12] = 100; fc->rc_ram[0][13] = 10;
+    fc->rc_ram[0][14] = MSP_THR_LIMIT_SCALE; fc->rc_ram[0][15] = 95;
+    /* Rate Profile #2 (idx 1) */
+    fc->rc_ram[1][0]  = 120; fc->rc_ram[1][1]  = 15; fc->rc_ram[1][2]  = 75;
+    fc->rc_ram[1][3]  = 75;  fc->rc_ram[1][4]  = 70; fc->rc_ram[1][10] = 10;
+    fc->rc_ram[1][11] = 115; fc->rc_ram[1][12] = 120; fc->rc_ram[1][13] = 15;
+    fc->rc_ram[1][14] = MSP_THR_LIMIT_CLIP; fc->rc_ram[1][15] = 80;
+    /* Rate Profile #3 (idx 2) */
+    fc->rc_ram[2][0]  = 85;  fc->rc_ram[2][1]  = 20; fc->rc_ram[2][2]  = 60;
+    fc->rc_ram[2][3]  = 60;  fc->rc_ram[2][4]  = 55; fc->rc_ram[2][10] = 12;
+    fc->rc_ram[2][11] = 85;  fc->rc_ram[2][12] = 85;  fc->rc_ram[2][13] = 20;
+    fc->rc_ram[2][14] = MSP_THR_LIMIT_OFF; fc->rc_ram[2][15] = 100;
     memcpy(fc->rc_eeprom, fc->rc_ram, sizeof fc->rc_ram);
 
-    /* Betaflight PIDs (30 bytes: 10 items x 3) */
+    /* Betaflight PIDs (3 PID profiles x 30 bytes: 10 items x 3) */
     memset(fc->pid_ram, 0, sizeof fc->pid_ram);
-    fc->pid_ram[0] = 45; fc->pid_ram[1] = 85; fc->pid_ram[2] = 30; /* Roll */
-    fc->pid_ram[3] = 47; fc->pid_ram[4] = 90; fc->pid_ram[5] = 34; /* Pitch */
-    fc->pid_ram[6] = 45; fc->pid_ram[7] = 85; fc->pid_ram[8] = 0;  /* Yaw */
-    /* Sentinel non-RPY PIDs (Level, Mag, etc.) to verify they are preserved verbatim */
-    fc->pid_ram[21] = 50; fc->pid_ram[22] = 50; fc->pid_ram[23] = 75;
-    fc->pid_ram[24] = 40; fc->pid_ram[27] = 55; fc->pid_ram[29] = 99;
+    for (int p = 0; p < MSP_PID_PROFILE_COUNT; p++) {
+        uint8_t *pd = fc->pid_ram[p];
+        /* Sentinel non-RPY PIDs (Level, Mag, etc.) to verify they are preserved verbatim */
+        pd[21] = 50; pd[22] = 50; pd[23] = 75;
+        pd[24] = 40; pd[27] = 55; pd[29] = 99;
+    }
+    /* PID Profile #1 (idx 0) */
+    fc->pid_ram[0][0] = 45; fc->pid_ram[0][1] = 85; fc->pid_ram[0][2] = 30;
+    fc->pid_ram[0][3] = 47; fc->pid_ram[0][4] = 90; fc->pid_ram[0][5] = 34;
+    fc->pid_ram[0][6] = 45; fc->pid_ram[0][7] = 85; fc->pid_ram[0][8] = 0;
+    /* PID Profile #2 (idx 1) */
+    fc->pid_ram[1][0] = 55; fc->pid_ram[1][1] = 90; fc->pid_ram[1][2] = 38;
+    fc->pid_ram[1][3] = 58; fc->pid_ram[1][4] = 95; fc->pid_ram[1][5] = 42;
+    fc->pid_ram[1][6] = 50; fc->pid_ram[1][7] = 88; fc->pid_ram[1][8] = 2;
+    /* PID Profile #3 (idx 2) */
+    fc->pid_ram[2][0] = 38; fc->pid_ram[2][1] = 75; fc->pid_ram[2][2] = 25;
+    fc->pid_ram[2][3] = 40; fc->pid_ram[2][4] = 80; fc->pid_ram[2][5] = 28;
+    fc->pid_ram[2][6] = 42; fc->pid_ram[2][7] = 78; fc->pid_ram[2][8] = 0;
     memcpy(fc->pid_eeprom, fc->pid_ram, sizeof fc->pid_ram);
+
+    /* Betaflight Battery Config (API 1.41+ 13 bytes: Min/Max/Warn + Capacity + Meter sources) */
+    fc->bat_ram[0] = 33;  /* legacy vbat_min 3.3V */
+    fc->bat_ram[1] = 43;  /* legacy vbat_max 4.3V */
+    fc->bat_ram[2] = 35;  /* legacy vbat_warn 3.5V */
+    write_u16(fc->bat_ram + 3, 1300); /* 1300 mAh */
+    fc->bat_ram[5] = 1;   /* voltage_meter_source = ADC (untouched sentinel) */
+    fc->bat_ram[6] = 3;   /* current_meter_source = ESC (untouched sentinel) */
+    write_u16(fc->bat_ram + 7,  330); /* 3.30 V min */
+    write_u16(fc->bat_ram + 9,  430); /* 4.30 V max */
+    write_u16(fc->bat_ram + 11, 350); /* 3.50 V warn */
+    memcpy(fc->bat_eeprom, fc->bat_ram, sizeof fc->bat_ram);
 }
 
 static int start_common(mock_fc *fc, int fd, int is_pty) {
@@ -640,6 +741,12 @@ void mock_fc_set_vbat(mock_fc *fc, uint16_t vbat_cv) {
 void mock_fc_set_reject_status_ex(mock_fc *fc, int reject) {
     pthread_mutex_lock(&fc->mu);
     fc->reject_status_ex = reject ? 1 : 0;
+    pthread_mutex_unlock(&fc->mu);
+}
+
+void mock_fc_set_reject_acc_calib(mock_fc *fc, int reject) {
+    pthread_mutex_lock(&fc->mu);
+    fc->reject_acc_calib = reject ? 1 : 0;
     pthread_mutex_unlock(&fc->mu);
 }
 

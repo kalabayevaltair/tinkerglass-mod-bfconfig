@@ -148,7 +148,7 @@ test("mod.json satisfies schema 3 manifest validation", () => {
   assert.equal(m.schema, 3);
   assert.equal(m.id, "bfconfig");
   assert.equal(m.name, "BF Configurator");
-  assert.equal(m.version, "0.1.2");
+  assert.equal(m.version, "0.2.0");
   assert.deepEqual(m.authors, ["kalabayevaltair"]);
   assert.equal(m.links?.source, "https://github.com/kalabayevaltair/tinkerglass-mod-bfconfig");
   assert.ok(m.capabilities && m.capabilities.length >= 2);
@@ -170,18 +170,20 @@ test("C unit, safety barrier, PTY read/modify/save, reconnect, and font-metric l
   assert.match(r.stdout, /ALL PASSED/);
 });
 
-test("E2E bfconfig binary drives VTX/Rates/PID edits and EEPROM save over PTY with TG_UI_DUMP", async () => {
+test("E2E bfconfig binary drives Name/VTX/Rates/PID/Profiles/Battery/AccCal over PTY with TG_UI_DUMP", async () => {
   const mock = await startMockPty();
   const root = makeTestRoot();
   const dumpDir = mkdtempSync(join(TMP, "dump-"));
   try {
     // Key sequence:
-    // 1. Start on Status (connected, row 0 = Pilot / Craft Name "BFQUAD"):
-    //    OK (open Name Editor), UP ('B'->'C'), OK (commit "CFQUAD"), DOWN (row 1 = Save Name), OK (SET_NAME + EEPROM)
-    // 2. RIGHT to VTX -> Band R->A, Channel 5->6, Pit ON, Save EEPROM
-    // 3. RIGHT to Rates -> Roll RC Rate 100->101, Throttle Limit Scale->Clip, Limit Percent 95->89, Save EEPROM
-    // 4. RIGHT to PID -> Roll P 45->46, Save EEPROM
-    // 5. RIGHT to Actions -> Reboot FC -> Confirm dialog -> BACK (cancel) -> BACK (exit)
+    // 1. Status (row 0 = Pilot Name "BFQUAD"): edit -> "CFQUAD", row 1 Save Name (EEPROM)
+    // 2. RIGHT -> VTX: Band R->A, Channel 5->6, Pit ON, Save EEPROM
+    // 3. RIGHT -> Rates: row 0 switch Rate Profile 1->2, row 1 Roll RC 120->121,
+    //    row 10 Thr Clip->Scale, row 11 Pct 80->86%, row 13 Save EEPROM
+    // 4. RIGHT -> PID: row 0 switch PID Profile 1->2, row 1 Roll P 55->56, row 11 Save EEPROM
+    // 5. RIGHT -> Battery: Min 3.30->3.29, Warn 3.50->3.51, Max 4.30->4.32, Cap 1300->1410, row 5 Save EEPROM
+    // 6. RIGHT -> Actions: row 1 Calibrate Acc -> Confirm -> executes pending calib ->
+    //    row 2 Reboot FC -> Confirm dialog -> BACK (cancel) -> BACK (exit)
     const keys = [
       "OK", "UP", "OK",                                                 // Pilot Name "BFQUAD" -> "CFQUAD"
       "DOWN", "OK",                                                     // Row 1 Save Name (EEPROM)
@@ -191,15 +193,25 @@ test("E2E bfconfig binary drives VTX/Rates/PID edits and EEPROM save over PTY wi
       "DOWN", "DOWN", "OK",                                             // Pit Mode OFF -> ON
       "DOWN", "DOWN", "OK",                                             // Save VTX to EEPROM
       "RIGHT",                                                          // Rates tab
-      "OK", "RIGHT", "OK",                                              // Roll RC Rate 100 -> 101
-      "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", // Row 9 Throttle Limit
-      "OK", "RIGHT", "OK",                                              // Scale -> Clip
-      "DOWN", "OK", "DOWN", "LEFT", "OK",                               // Row 10 Limit Percent 95 -> 90 -> 89
-      "DOWN", "DOWN", "OK",                                             // Row 12 Save Rates + Throttle Limit
+      "OK", "RIGHT", "OK",                                              // Row 0 Rate Profile 1 -> 2
+      "DOWN", "OK", "RIGHT", "OK",                                      // Row 1 Roll RC Rate 120 -> 121
+      "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", // Row 10 Throttle Limit
+      "OK", "LEFT", "OK",                                               // Clip -> Scale
+      "DOWN", "OK", "UP", "RIGHT", "OK",                                // Row 11 Limit Percent 80 -> 85 -> 86
+      "DOWN", "DOWN", "OK",                                             // Row 13 Save Rates + Throttle Limit
       "RIGHT",                                                          // PID tab
-      "OK", "RIGHT", "OK",                                              // Roll P 45 -> 46
-      "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "OK", // Row 10 Save PID
-      "RIGHT", "DOWN", "OK",                                            // Actions -> Reboot FC -> Confirm dialog
+      "OK", "RIGHT", "OK",                                              // Row 0 PID Profile 1 -> 2
+      "DOWN", "OK", "RIGHT", "OK",                                      // Row 1 Roll P 55 -> 56
+      "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "OK", // Row 11 Save PID
+      "RIGHT",                                                          // Battery tab
+      "OK", "LEFT", "OK",                                               // Row 0 Min Cell 3.30 -> 3.29 V
+      "DOWN", "OK", "RIGHT", "OK",                                      // Row 1 Warn Cell 3.50 -> 3.51 V
+      "DOWN", "OK", "RIGHT", "RIGHT", "OK",                             // Row 2 Max Cell 4.30 -> 4.32 V
+      "DOWN", "OK", "UP", "RIGHT", "OK",                                // Row 3 Capacity 1300 -> 1410 mAh
+      "DOWN", "DOWN", "OK",                                             // Row 5 Save Battery to EEPROM
+      "RIGHT",                                                          // Actions tab
+      "DOWN", "OK", "LEFT", "OK",                                       // Row 1 Calibrate Acc -> Confirm
+      "DOWN", "OK",                                                     // Row 2 Reboot FC -> Confirm dialog
       "BACK", "BACK",                                                   // Cancel dialog -> Exit
     ].join(",");
 
@@ -220,13 +232,19 @@ test("E2E bfconfig binary drives VTX/Rates/PID edits and EEPROM save over PTY wi
     const stats = await mock.send("stats");
     assert.match(stats, /name=CFQUAD /, `unexpected Pilot Name state: ${stats}`);
     assert.match(stats, /band=1 ch=6 pwr=3 pit=1/, `unexpected VTX state: ${stats}`);
-    assert.match(stats, /r_rc=101 /, `unexpected Rates state: ${stats}`);
-    assert.match(stats, /tl_type=2 tl_pct=89 /, `unexpected Throttle Limit state: ${stats}`);
-    assert.match(stats, /p_r=46 /, `unexpected PID state: ${stats}`);
-    assert.match(stats, /set_name=1 set_vtx=1 set_rc=1 set_pid=1 eeprom=4 reboot=0 dfu=0/, `unexpected counters: ${stats}`);
+    assert.match(stats, /pid_prof=1 rate_prof=1 /, `unexpected Profile state: ${stats}`);
+    assert.match(stats, /r_rc=121 /, `unexpected Rates state: ${stats}`);
+    assert.match(stats, /tl_type=1 tl_pct=86 /, `unexpected Throttle Limit state: ${stats}`);
+    assert.match(stats, /p_r=56 /, `unexpected PID state: ${stats}`);
+    assert.match(stats, /bat_min=329 bat_warn=351 bat_max=432 bat_cap=1410 vsrc=1 isrc=3/, `unexpected Battery state: ${stats}`);
+    assert.match(
+      stats,
+      /set_name=1 set_bat=1 set_vtx=1 set_rc=1 set_pid=1 sel_set=2 acc_cal=1 eeprom=5 reboot=0 dfu=0/,
+      `unexpected counters: ${stats}`,
+    );
 
     const frames = readdirSync(dumpDir).filter((f) => f.endsWith(".ppm")).sort();
-    assert.ok(frames.length >= 10, `expected dumped PPM frames, got ${frames.length}`);
+    assert.ok(frames.length >= 15, `expected dumped PPM frames, got ${frames.length}`);
     const firstPpm = readFileSync(join(dumpDir, frames[frames.length - 1]));
     assert.equal(firstPpm.subarray(0, 13).toString("ascii"), "P6\n1920 1080\n");
   } finally {
@@ -234,21 +252,29 @@ test("E2E bfconfig binary drives VTX/Rates/PID edits and EEPROM save over PTY wi
   }
 });
 
-test("E2E bfconfig binary refuses all writes while mock FC is ARMED", async () => {
+test("E2E bfconfig binary refuses all writes, profile switches, and acc calib while mock FC is ARMED", async () => {
   const mock = await startMockPty(["--armed"]);
   const root = makeTestRoot();
   try {
-    // Status -> edit Pilot Name & try Save; VTX -> try Save; Rates -> edit Throttle Limit & try Save; Actions -> try DFU
+    // Status -> edit Pilot Name & Save; VTX -> Save; Rates -> Profile switch & Save;
+    // PID -> Profile switch & Save; Battery -> edit & Save; Actions -> Calibrate Acc & DFU
     const keys = [
       "OK", "UP", "OK", "DOWN", "OK",               // Edit Pilot Name & Save Name (blocked!)
       "RIGHT",
       "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "OK", // VTX Save to EEPROM (blocked!)
       "RIGHT",                                      // Rates tab
-      "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", // Row 9 Throttle Limit
+      "OK",                                         // Row 0 Rate Profile switch (blocked!)
+      "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", // Row 10 Throttle Limit
       "OK", "RIGHT", "OK",                          // Scale -> Clip locally
-      "DOWN", "DOWN", "DOWN", "OK",                 // Row 12 Save Rates (blocked!)
-      "RIGHT", "RIGHT",                             // Actions tab
-      "DOWN", "DOWN", "OK",                         // Enter DFU (blocked!)
+      "DOWN", "DOWN", "DOWN", "OK",                 // Row 13 Save Rates (blocked!)
+      "RIGHT",                                      // PID tab
+      "OK",                                         // Row 0 PID Profile switch (blocked!)
+      "RIGHT",                                      // Battery tab
+      "OK", "LEFT", "OK",                           // Edit Min Cell locally
+      "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "OK", // Row 5 Save Battery (blocked!)
+      "RIGHT",                                      // Actions tab
+      "DOWN", "OK",                                 // Row 1 Calibrate Acc (blocked!)
+      "DOWN", "DOWN", "OK",                         // Row 3 Enter DFU (blocked!)
       "BACK",
     ].join(",");
 

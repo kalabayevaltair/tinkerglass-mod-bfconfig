@@ -139,6 +139,51 @@ static void test_msp_parser_valid_and_bounds(void) {
     CHECK(msp_encode_set_name("BAD\nNAME", enc_name, sizeof enc_name) == MSP_ERR_ARGS);
     CHECK(msp_name_step_char(' ', 1) == 'A' && msp_name_step_char('A', -1) == ' ');
 
+    /* MSP_BATTERY_CONFIG / MSP_SET_BATTERY_CONFIG codec bounds (legacy 7-byte & API 1.41+ 13/15-byte) */
+    msp_battery_config bat;
+    uint8_t enc_bat[32];
+    CHECK(msp_decode_battery_config(tiny, 4, &bat) == MSP_ERR_PROTO);
+
+    uint8_t bat7[7] = { 33, 43, 35, 0x14, 0x05, 1, 2 }; /* 1300 mAh = 0x0514, V=ADC, I=Virtual */
+    CHECK(msp_decode_battery_config(bat7, sizeof bat7, &bat) == MSP_OK);
+    CHECK(bat.has_16bit_voltage == 0 && bat.vbat_min_cell_cv == 330 && bat.vbat_max_cell_cv == 430 &&
+          bat.vbat_warn_cell_cv == 350 && bat.capacity_mah == 1300 &&
+          bat.voltage_meter_source == 1 && bat.current_meter_source == 2);
+    CHECK(msp_encode_set_battery_config(&bat, enc_bat, sizeof enc_bat) == 7);
+    CHECK(enc_bat[0] == 33 && enc_bat[1] == 43 && enc_bat[2] == 35 && enc_bat[5] == 1 && enc_bat[6] == 2);
+
+    uint8_t bat15[15] = {
+        33, 43, 35, 0x14, 0x05, 1, 3,
+        0x45, 0x01, /* 325 = 3.25 V min */
+        0xb3, 0x01, /* 435 = 4.35 V max */
+        0x5c, 0x01, /* 348 = 3.48 V warn */
+        0xaa, 0x55  /* trailing future-API sentinel bytes */
+    };
+    CHECK(msp_decode_battery_config(bat15, sizeof bat15, &bat) == MSP_OK);
+    CHECK(bat.has_16bit_voltage == 1 && bat.vbat_min_cell_cv == 325 && bat.vbat_max_cell_cv == 435 &&
+          bat.vbat_warn_cell_cv == 348 && bat.voltage_meter_source == 1 && bat.current_meter_source == 3);
+    bat.capacity_mah = 1550;
+    CHECK(msp_encode_set_battery_config(&bat, enc_bat, sizeof enc_bat) == 15);
+    CHECK(enc_bat[0] == 33 && enc_bat[1] == 44 && enc_bat[2] == 35); /* rounded decivolts */
+    CHECK(enc_bat[5] == 1 && enc_bat[6] == 3 && enc_bat[13] == 0xaa && enc_bat[14] == 0x55);
+    bat.vbat_min_cell_cv = 99;
+    CHECK(msp_encode_set_battery_config(&bat, enc_bat, sizeof enc_bat) == MSP_ERR_ARGS);
+    bat.vbat_min_cell_cv = 501;
+    CHECK(msp_encode_set_battery_config(&bat, enc_bat, sizeof enc_bat) == MSP_ERR_ARGS);
+
+    /* MSP_SELECT_SETTING encoding & bounds + write-command classification */
+    uint8_t sel_b = 0;
+    CHECK(msp_encode_select_setting(0, 0, &sel_b) == 1 && sel_b == 0);
+    CHECK(msp_encode_select_setting(0, 2, &sel_b) == 1 && sel_b == 2);
+    CHECK(msp_encode_select_setting(0, 3, &sel_b) == MSP_ERR_ARGS);
+    CHECK(msp_encode_select_setting(1, 0, &sel_b) == 1 && sel_b == 0x80);
+    CHECK(msp_encode_select_setting(1, 2, &sel_b) == 1 && sel_b == 0x82);
+    CHECK(msp_encode_select_setting(1, 3, &sel_b) == MSP_ERR_ARGS);
+    CHECK(msp_is_write_cmd(MSP_SET_BATTERY_CONFIG) == 1);
+    CHECK(msp_is_write_cmd(MSP_ACC_CALIBRATION) == 1);
+    CHECK(msp_is_write_cmd(MSP_SELECT_SETTING) == 1);
+    CHECK(msp_is_write_cmd(MSP_BATTERY_CONFIG) == 0);
+
     printf("  [ok] msp parser valid & bounds\n");
 }
 
@@ -244,13 +289,15 @@ static void test_armed_barrier_blocks_all_writes(void) {
     msp_vtx_config vtx;
     msp_rc_tuning rct;
     msp_pid_config pid;
+    msp_battery_config bat;
     CHECK(msp_get_fc_info(&conn, &info) == MSP_OK);
     CHECK(msp_get_status(&conn, &st) == MSP_OK && st.armed == 1);
     CHECK(msp_get_vtx_config(&conn, &vtx) == MSP_OK);
     CHECK(msp_get_rc_tuning(&conn, &rct) == MSP_OK);
     CHECK(msp_get_pid(&conn, &pid) == MSP_OK);
+    CHECK(msp_get_battery_config(&conn, &bat) == MSP_OK);
 
-    /* Every single write/reboot/DFU command MUST be blocked with MSP_ERR_ARMED */
+    /* Every single write/profile/calib/reboot/DFU command MUST be blocked with MSP_ERR_ARMED */
     CHECK(msp_set_name(&conn, "BLOCKED") == MSP_ERR_ARMED);
     vtx.band = 1; vtx.channel = 2;
     CHECK(msp_set_vtx_config(&conn, &vtx) == MSP_ERR_ARMED);
@@ -260,6 +307,11 @@ static void test_armed_barrier_blocks_all_writes(void) {
     CHECK(msp_set_rc_tuning(&conn, &rct) == MSP_ERR_ARMED);
     pid.p[0] = 80;
     CHECK(msp_set_pid(&conn, &pid) == MSP_ERR_ARMED);
+    bat.vbat_min_cell_cv = 320;
+    CHECK(msp_set_battery_config(&conn, &bat) == MSP_ERR_ARMED);
+    CHECK(msp_select_pid_profile(&conn, 1) == MSP_ERR_ARMED);
+    CHECK(msp_select_rate_profile(&conn, 1) == MSP_ERR_ARMED);
+    CHECK(msp_acc_calibration(&conn) == MSP_ERR_ARMED);
     CHECK(msp_eeprom_write(&conn) == MSP_ERR_ARMED);
     CHECK(msp_reboot(&conn, MSP_REBOOT_FIRMWARE) == MSP_ERR_ARMED);
     CHECK(msp_reboot(&conn, MSP_REBOOT_BOOTLOADER_ROM) == MSP_ERR_ARMED);
@@ -268,6 +320,10 @@ static void test_armed_barrier_blocks_all_writes(void) {
     mock_fc_set_reject_status_ex(&fc, 1);
     CHECK(msp_get_status(&conn, &st) == MSP_OK && st.armed == 1);
     CHECK(msp_set_vtx_config(&conn, &vtx) == MSP_ERR_ARMED);
+    CHECK(msp_set_battery_config(&conn, &bat) == MSP_ERR_ARMED);
+    CHECK(msp_select_pid_profile(&conn, 1) == MSP_ERR_ARMED);
+    CHECK(msp_select_rate_profile(&conn, 1) == MSP_ERR_ARMED);
+    CHECK(msp_acc_calibration(&conn) == MSP_ERR_ARMED);
     CHECK(msp_eeprom_write(&conn) == MSP_ERR_ARMED);
     CHECK(msp_reboot(&conn, MSP_REBOOT_BOOTLOADER_ROM) == MSP_ERR_ARMED);
 
@@ -275,9 +331,12 @@ static void test_armed_barrier_blocks_all_writes(void) {
     pthread_mutex_lock(&fc.mu);
     CHECK(fc.total_write_cmds == 0);
     CHECK(fc.set_name_count == 0);
+    CHECK(fc.set_bat_count == 0);
     CHECK(fc.set_vtx_count == 0);
     CHECK(fc.set_rc_tuning_count == 0);
     CHECK(fc.set_pid_count == 0);
+    CHECK(fc.select_setting_count == 0);
+    CHECK(fc.acc_calib_count == 0);
     CHECK(fc.eeprom_write_count == 0);
     CHECK(fc.reboot_count == 0);
     CHECK(fc.dfu_count == 0);
@@ -357,10 +416,51 @@ static void test_read_modify_set_eeprom_cycle_pty(void) {
     CHECK(msp_set_pid(&conn, &pid) == MSP_OK);
     CHECK(msp_eeprom_write(&conn) == MSP_OK);
 
-    /* Modify Name & VTX in RAM WITHOUT EEPROM_WRITE, then reboot: EEPROM values MUST survive, unsaved RAM changes MUST revert! */
+    /* Profile switching (MSP_SELECT_SETTING): PID Profile 1 -> 2 -> 3 -> 1 & Rate Profile 1 -> 2 -> 1 */
+    msp_status_info st_prof;
+    msp_pid_config pid_p2;
+    CHECK(msp_select_pid_profile(&conn, 1) == MSP_OK);
+    CHECK(msp_get_status(&conn, &st_prof) == MSP_OK && st_prof.pid_profile == 1);
+    CHECK(msp_get_pid(&conn, &pid_p2) == MSP_OK && pid_p2.p[MSP_AXIS_ROLL] == 55 && pid_p2.d[MSP_AXIS_ROLL] == 38);
+    CHECK(msp_select_pid_profile(&conn, 2) == MSP_OK);
+    CHECK(msp_get_status(&conn, &st_prof) == MSP_OK && st_prof.pid_profile == 2);
+    CHECK(msp_get_pid(&conn, &pid_p2) == MSP_OK && pid_p2.p[MSP_AXIS_ROLL] == 38 && pid_p2.d[MSP_AXIS_ROLL] == 25);
+    CHECK(msp_select_pid_profile(&conn, 0) == MSP_OK);
+
+    msp_rc_tuning rc_p2;
+    CHECK(msp_select_rate_profile(&conn, 1) == MSP_OK);
+    CHECK(msp_get_status(&conn, &st_prof) == MSP_OK && st_prof.rate_profile == 1);
+    CHECK(msp_get_rc_tuning(&conn, &rc_p2) == MSP_OK && rc_p2.rc_rate[MSP_AXIS_ROLL] == 120 &&
+          rc_p2.throttle_limit_type == MSP_THR_LIMIT_CLIP && rc_p2.throttle_limit_percent == 80);
+    CHECK(msp_select_rate_profile(&conn, 0) == MSP_OK);
+
+    /* Accelerometer calibration (MSP_ACC_CALIBRATION): OK path + FC error path */
+    mock_fc_set_arming_flags(&fc, (1u << 16) | (1u << 23)); /* MSP | ACC_CALIB */
+    CHECK(msp_acc_calibration(&conn) == MSP_OK);
+    CHECK(msp_get_status(&conn, &st_prof) == MSP_OK && (st_prof.arming_disable_flags & (1u << 23)) == 0);
+    mock_fc_set_reject_acc_calib(&fc, 1);
+    CHECK(msp_acc_calibration(&conn) == MSP_ERR_FC_ERROR);
+    mock_fc_set_reject_acc_calib(&fc, 0);
+
+    /* Battery Config: read -> modify -> SET_BATTERY_CONFIG -> EEPROM_WRITE + check untouched meter sources */
+    msp_battery_config bat;
+    CHECK(msp_get_battery_config(&conn, &bat) == MSP_OK);
+    CHECK(bat.has_16bit_voltage == 1 && bat.vbat_min_cell_cv == 330 && bat.vbat_warn_cell_cv == 350 &&
+          bat.vbat_max_cell_cv == 430 && bat.capacity_mah == 1300 &&
+          bat.voltage_meter_source == 1 && bat.current_meter_source == 3);
+    bat.vbat_min_cell_cv = 325;
+    bat.vbat_warn_cell_cv = 348;
+    bat.vbat_max_cell_cv = 435;
+    bat.capacity_mah = 1550;
+    CHECK(msp_set_battery_config(&conn, &bat) == MSP_OK);
+    CHECK(msp_eeprom_write(&conn) == MSP_OK);
+
+    /* Modify Name, VTX & Battery in RAM WITHOUT EEPROM_WRITE, then reboot: EEPROM values MUST survive, unsaved RAM changes MUST revert! */
     CHECK(msp_set_name(&conn, "UNSAVED") == MSP_OK);
     vtx.band = 1; vtx.channel = 8;
     CHECK(msp_set_vtx_config(&conn, &vtx) == MSP_OK);
+    bat.vbat_min_cell_cv = 310; bat.capacity_mah = 900;
+    CHECK(msp_set_battery_config(&conn, &bat) == MSP_OK);
     CHECK(msp_reboot(&conn, MSP_REBOOT_FIRMWARE) == MSP_OK);
 
     CHECK(msp_get_name(&conn, pilot_name, sizeof pilot_name) == MSP_OK);
@@ -388,10 +488,18 @@ static void test_read_modify_set_eeprom_cycle_pty(void) {
     /* Verify untouched Level/Mag sentinel PID bytes survived! */
     CHECK(pid_after.raw[21] == 50 && pid_after.raw[23] == 75 && pid_after.raw[29] == 99);
 
+    msp_battery_config bat_after;
+    CHECK(msp_get_battery_config(&conn, &bat_after) == MSP_OK);
+    CHECK(bat_after.has_16bit_voltage == 1 && bat_after.vbat_min_cell_cv == 325 &&
+          bat_after.vbat_warn_cell_cv == 348 && bat_after.vbat_max_cell_cv == 435 &&
+          bat_after.capacity_mah == 1550);
+    /* Verify untouched meter source bytes survived! */
+    CHECK(bat_after.voltage_meter_source == 1 && bat_after.current_meter_source == 3);
+
     msp_conn_close(&conn);
     mock_fc_stop(&fc);
     unsetenv("BFCONFIG_PORT");
-    printf("  [ok] read -> modify -> SET -> EEPROM_WRITE -> reboot cycle (PTY, VTX/Rates/PID)\n");
+    printf("  [ok] read -> modify -> SET -> EEPROM_WRITE -> reboot cycle (PTY, Name/VTX/Rates/PID/Profiles/AccCal/Battery)\n");
 }
 
 /* ---- 4. Cable disconnect & reconnect recovery ---------------------------- */
@@ -504,9 +612,26 @@ static void test_ui_joystick_flows_and_safety(void) {
     bf_ui_handle_key(&app, TG_UI_OK, 1140);
     CHECK(app.vtx_dirty == 0 && app.vtx_live.channel == 6 && app.vtx_live.pit_mode == 1);
 
-    /* Switch to Rates tab -> test Throttle Limit editing, Off-lock on Limit Percent, +/-1% & +/-5% steps, and Save */
+    /* Switch to Rates tab -> test Rate Profile switching (row 0), then Throttle Limit editing & Save */
     bf_ui_handle_key(&app, TG_UI_RIGHT, 1150); /* Rates */
     CHECK(app.tab == BF_TAB_RATES);
+    CHECK(app.sel[BF_TAB_RATES] == BF_RATES_ROW_PROFILE);
+    CHECK(app.status.rate_profile == 0 && app.rc_live.rc_rate[0] == 100);
+    /* Switch Rate Profile 1 -> 2 and verify Rates + Status reloaded */
+    bf_ui_handle_key(&app, TG_UI_OK, 1151);
+    CHECK(app.editing == 1 && app.profile_edit_idx == 0);
+    bf_ui_handle_key(&app, TG_UI_RIGHT, 1152); /* Profile 2 (idx 1) */
+    CHECK(app.profile_edit_idx == 1);
+    bf_ui_handle_key(&app, TG_UI_OK, 1153);
+    CHECK(app.editing == 0 && app.status.rate_profile == 1 && app.rc_live.rc_rate[0] == 120 &&
+          app.rc_live.throttle_limit_type == MSP_THR_LIMIT_CLIP && app.rc_live.throttle_limit_percent == 80);
+    /* Switch Rate Profile back 2 -> 1 */
+    bf_ui_handle_key(&app, TG_UI_OK, 1154);
+    bf_ui_handle_key(&app, TG_UI_LEFT, 1154);
+    bf_ui_handle_key(&app, TG_UI_OK, 1154);
+    CHECK(app.status.rate_profile == 0 && app.rc_live.rc_rate[0] == 100 &&
+          app.rc_live.throttle_limit_type == MSP_THR_LIMIT_SCALE);
+
     app.sel[BF_TAB_RATES] = BF_RATES_ROW_THR_TYPE;
     CHECK(app.rc_edit.throttle_limit_type == MSP_THR_LIMIT_SCALE);
     bf_ui_handle_key(&app, TG_UI_OK, 1155);
@@ -529,7 +654,7 @@ static void test_ui_joystick_flows_and_safety(void) {
     bf_ui_handle_key(&app, TG_UI_OK, 1186);
     CHECK(app.rc_edit.throttle_limit_type == MSP_THR_LIMIT_CLIP);
 
-    bf_ui_handle_key(&app, TG_UI_DOWN, 1188); /* row 10 Limit Percent */
+    bf_ui_handle_key(&app, TG_UI_DOWN, 1188); /* row 11 Limit Percent */
     bf_ui_handle_key(&app, TG_UI_OK, 1190);
     CHECK(app.editing == 1);
     bf_ui_handle_key(&app, TG_UI_DOWN, 1192); /* 95 -> 90 (-5%) */
@@ -544,19 +669,74 @@ static void test_ui_joystick_flows_and_safety(void) {
     bf_ui_handle_key(&app, TG_UI_RIGHT, 1200); /* 85 -> 86 */
     bf_ui_handle_key(&app, TG_UI_OK, 1201);
     CHECK(app.rc_edit.throttle_limit_percent == 86 && app.rc_dirty == 1);
-    bf_ui_handle_key(&app, TG_UI_DOWN, 1202); /* row 11 Apply Rates */
-    bf_ui_handle_key(&app, TG_UI_DOWN, 1203); /* row 12 Save to EEPROM */
+    bf_ui_handle_key(&app, TG_UI_DOWN, 1202); /* row 12 Apply Rates */
+    bf_ui_handle_key(&app, TG_UI_DOWN, 1203); /* row 13 Save to EEPROM */
     bf_ui_handle_key(&app, TG_UI_OK, 1204);
     CHECK(app.rc_dirty == 0 && app.rc_live.throttle_limit_type == MSP_THR_LIMIT_CLIP &&
           app.rc_live.throttle_limit_percent == 86);
 
-    /* Switch to Actions tab -> test Reboot confirm modal Cancel default & Confirm DFU */
+    /* Switch to PID tab -> test PID Profile switching (row 0) + BACK cancel */
     bf_ui_handle_key(&app, TG_UI_RIGHT, 1210); /* PID */
+    CHECK(app.tab == BF_TAB_PID && app.sel[BF_TAB_PID] == BF_PID_ROW_PROFILE);
+    CHECK(app.status.pid_profile == 0 && app.pid_live.p[0] == 45);
+    bf_ui_handle_key(&app, TG_UI_OK, 1211);
+    bf_ui_handle_key(&app, TG_UI_RIGHT, 1212);
+    bf_ui_handle_key(&app, TG_UI_BACK, 1213); /* cancel -> remains Profile 1 */
+    CHECK(app.editing == 0 && app.status.pid_profile == 0 && app.pid_live.p[0] == 45);
+    bf_ui_handle_key(&app, TG_UI_OK, 1214);
+    bf_ui_handle_key(&app, TG_UI_RIGHT, 1215); /* Profile 2 (idx 1) */
+    bf_ui_handle_key(&app, TG_UI_OK, 1216);
+    CHECK(app.status.pid_profile == 1 && app.pid_live.p[0] == 55 && app.pid_live.d[0] == 38);
+
+    /* Switch to Battery tab -> edit Min Cell & Capacity + BACK revert + Save EEPROM */
+    bf_ui_handle_key(&app, TG_UI_RIGHT, 1217); /* Battery */
+    CHECK(app.tab == BF_TAB_BATTERY);
+    CHECK(app.bat_live.valid == 1 && app.bat_live.vbat_min_cell_cv == 330 && app.bat_live.capacity_mah == 1300);
+    bf_ui_handle_key(&app, TG_UI_OK, 1218);   /* row 0 Min Cell */
+    bf_ui_handle_key(&app, TG_UI_DOWN, 1218); /* 330 -> 320 (-0.10V) */
+    bf_ui_handle_key(&app, TG_UI_RIGHT, 1218);/* 320 -> 321 (+0.01V) */
+    CHECK(app.bat_edit.vbat_min_cell_cv == 321 && app.bat_dirty == 1);
+    bf_ui_handle_key(&app, TG_UI_BACK, 1218); /* revert -> 330 */
+    CHECK(app.editing == 0 && app.bat_edit.vbat_min_cell_cv == 330 && app.bat_dirty == 0);
+
+    bf_ui_handle_key(&app, TG_UI_OK, 1219);
+    bf_ui_handle_key(&app, TG_UI_LEFT, 1219); /* 330 -> 329 (-0.01V) */
+    bf_ui_handle_key(&app, TG_UI_OK, 1219);
+    bf_ui_handle_key(&app, TG_UI_DOWN, 1219); /* row 1 Warn */
+    bf_ui_handle_key(&app, TG_UI_DOWN, 1219); /* row 2 Max */
+    bf_ui_handle_key(&app, TG_UI_OK, 1219);
+    bf_ui_handle_key(&app, TG_UI_RIGHT, 1219);/* 430 -> 431 (+0.01V) */
+    bf_ui_handle_key(&app, TG_UI_OK, 1219);
+    bf_ui_handle_key(&app, TG_UI_DOWN, 1219); /* row 3 Capacity */
+    bf_ui_handle_key(&app, TG_UI_OK, 1219);
+    bf_ui_handle_key(&app, TG_UI_UP, 1219);   /* 1300 -> 1400 (+100 mAh) */
+    bf_ui_handle_key(&app, TG_UI_RIGHT, 1219);/* 1400 -> 1410 (+10 mAh) */
+    bf_ui_handle_key(&app, TG_UI_OK, 1219);
+    CHECK(app.bat_dirty == 1 && app.bat_edit.capacity_mah == 1410);
+    bf_ui_handle_key(&app, TG_UI_DOWN, 1219); /* row 4 Apply */
+    bf_ui_handle_key(&app, TG_UI_DOWN, 1219); /* row 5 Save EEPROM */
+    bf_ui_handle_key(&app, TG_UI_OK, 1219);
+    CHECK(app.bat_dirty == 0 && app.bat_live.vbat_min_cell_cv == 329 &&
+          app.bat_live.vbat_max_cell_cv == 431 && app.bat_live.capacity_mah == 1410 &&
+          app.bat_live.voltage_meter_source == 1 && app.bat_live.current_meter_source == 3);
+
+    /* Switch to Actions tab -> test Calibrate Acc (confirm -> Keep quad level -> Done), Reboot cancel, ARMED block & DFU */
     bf_ui_handle_key(&app, TG_UI_RIGHT, 1220); /* Actions */
     CHECK(app.tab == BF_TAB_ACTIONS);
 
-    /* Select Reboot (row 1), press OK -> modal defaults to Cancel (focus 1) */
-    bf_ui_handle_key(&app, TG_UI_DOWN, 1230);
+    /* Row 1: Calibrate Acc -> confirm dialog defaults to Cancel (focus 1) */
+    bf_ui_handle_key(&app, TG_UI_DOWN, 1221); /* row 1 = Calibrate Acc */
+    bf_ui_handle_key(&app, TG_UI_OK, 1222);
+    CHECK(app.confirm_kind == BF_CONFIRM_ACC_CALIB && app.confirm_focus == 1);
+    bf_ui_handle_key(&app, TG_UI_LEFT, 1223); /* focus Calibrate */
+    bf_ui_handle_key(&app, TG_UI_OK, 1224);
+    CHECK(app.confirm_kind == BF_CONFIRM_NONE && app.acc_calib_pending == 1);
+    CHECK(strstr(app.notice, "keep quad level") != NULL);
+    CHECK(bf_app_run_pending(&app, 1225) == 1);
+    CHECK(app.acc_calib_pending == 0 && app.notice_failed == 0 && strstr(app.notice, "Done") != NULL);
+
+    /* Select Reboot (row 2), press OK -> modal defaults to Cancel (focus 1) */
+    bf_ui_handle_key(&app, TG_UI_DOWN, 1230); /* row 2 = Reboot */
     bf_ui_handle_key(&app, TG_UI_OK, 1240);
     CHECK(app.confirm_kind == BF_CONFIRM_REBOOT && app.confirm_focus == 1);
     /* Pressing OK immediately cancels (safety default!) */
@@ -566,19 +746,25 @@ static void test_ui_joystick_flows_and_safety(void) {
     CHECK(fc.reboot_count == 0);
     pthread_mutex_unlock(&fc.mu);
 
-    /* Arm the FC -> UI blocks opening Actions confirmation AND blocks VTX Save! */
+    /* Arm the FC -> UI blocks Actions confirmation AND blocks Profile switching! */
     mock_fc_set_armed(&fc, 1);
     bf_app_poll(&app, 3000);
     CHECK(app.status.armed == 1);
     bf_ui_handle_key(&app, TG_UI_OK, 3010);
     CHECK(app.confirm_kind == BF_CONFIRM_NONE);
     CHECK(app.notice_failed == 1 && strstr(app.notice, "ARMED") != NULL);
+    /* Also verify PID Profile row is blocked when ARMED */
+    app.tab = BF_TAB_PID;
+    app.sel[BF_TAB_PID] = BF_PID_ROW_PROFILE;
+    bf_ui_handle_key(&app, TG_UI_OK, 3020);
+    CHECK(app.editing == 0 && app.notice_failed == 1 && strstr(app.notice, "ARMED") != NULL);
+    app.tab = BF_TAB_ACTIONS;
 
-    /* Disarm and confirm Enter DFU (row 2 -> OK -> LEFT to Confirm -> OK) */
+    /* Disarm and confirm Enter DFU (row 3 -> OK -> LEFT to Confirm -> OK) */
     mock_fc_set_armed(&fc, 0);
     bf_app_poll(&app, 5000);
     CHECK(app.status.armed == 0);
-    bf_ui_handle_key(&app, TG_UI_DOWN, 5010); /* row 2 = Enter DFU */
+    bf_ui_handle_key(&app, TG_UI_DOWN, 5010); /* row 3 = Enter DFU */
     bf_ui_handle_key(&app, TG_UI_OK, 5020);
     CHECK(app.confirm_kind == BF_CONFIRM_DFU && app.confirm_focus == 1);
     bf_ui_handle_key(&app, TG_UI_LEFT, 5030); /* focus Confirm */
@@ -588,7 +774,8 @@ static void test_ui_joystick_flows_and_safety(void) {
 
     pthread_mutex_lock(&fc.mu);
     CHECK(fc.set_name_count == 1 && fc.set_vtx_count == 1 && fc.set_rc_tuning_count == 1 &&
-          fc.eeprom_write_count == 3 && fc.dfu_count == 1);
+          fc.set_bat_count == 1 && fc.select_setting_count == 3 && fc.acc_calib_count == 1 &&
+          fc.eeprom_write_count == 4 && fc.dfu_count == 1);
     pthread_mutex_unlock(&fc.mu);
 
     /* BACK on main screen sets quit = 1 */
@@ -692,14 +879,18 @@ static void test_ui_layout_no_text_overlap(void) {
     }
     app.status.armed = 0;
 
-    /* D. Editing states on VTX, Rates, PID with dirty flags */
-    app.vtx_dirty = 1; app.rc_dirty = 1; app.pid_dirty = 1;
+    /* D. Editing states on VTX, Rates, PID, Battery with dirty flags & profile editing */
+    app.vtx_dirty = 1; app.rc_dirty = 1; app.pid_dirty = 1; app.bat_dirty = 1;
     app.editing = 1;
     app.tab = BF_TAB_VTX; app.sel[BF_TAB_VTX] = 0;
     bf_ui_render(ui, &app, &audit);
     assert_audit_clean("editing VTX", &audit, 0);
 
-    app.tab = BF_TAB_RATES; app.sel[BF_TAB_RATES] = 4;
+    app.tab = BF_TAB_RATES; app.sel[BF_TAB_RATES] = BF_RATES_ROW_PROFILE; app.profile_edit_idx = 1;
+    bf_ui_render(ui, &app, &audit);
+    assert_audit_clean("editing Rate Profile", &audit, 0);
+
+    app.sel[BF_TAB_RATES] = 5;
     bf_ui_render(ui, &app, &audit);
     assert_audit_clean("editing Rates", &audit, 0);
 
@@ -718,12 +909,41 @@ static void test_ui_layout_no_text_overlap(void) {
     app.rc_edit.throttle_limit_type = MSP_THR_LIMIT_SCALE;
     app.editing = 1;
 
-    app.tab = BF_TAB_PID; app.sel[BF_TAB_PID] = 8;
+    app.tab = BF_TAB_PID; app.sel[BF_TAB_PID] = BF_PID_ROW_PROFILE; app.profile_edit_idx = 2;
+    bf_ui_render(ui, &app, &audit);
+    assert_audit_clean("editing PID Profile", &audit, 0);
+
+    app.sel[BF_TAB_PID] = 9;
     bf_ui_render(ui, &app, &audit);
     assert_audit_clean("editing PID", &audit, 0);
+
+    app.tab = BF_TAB_BATTERY; app.sel[BF_TAB_BATTERY] = BF_BAT_ROW_MIN_CELL;
+    bf_ui_render(ui, &app, &audit);
+    assert_audit_clean("editing Battery Min Cell", &audit, 0);
+
+    app.sel[BF_TAB_BATTERY] = BF_BAT_ROW_CAPACITY;
+    bf_ui_render(ui, &app, &audit);
+    assert_audit_clean("editing Battery Capacity", &audit, 0);
+
+    app.bat_edit.has_16bit_voltage = 0;
+    app.sel[BF_TAB_BATTERY] = BF_BAT_ROW_MIN_CELL;
+    bf_ui_render(ui, &app, &audit);
+    assert_audit_clean("editing Battery legacy 8-bit voltage", &audit, 0);
+    app.bat_edit.has_16bit_voltage = 1;
     app.editing = 0;
 
-    /* E. Name Editor modal (including worst-case 16 wide 'W' characters!) & all 3 confirmation modals */
+    /* Check calibration progress & completion notices on Actions tab */
+    app.tab = BF_TAB_ACTIONS;
+    app.name_dirty = 1;
+    bf_app_set_notice(&app, "Calibrating accelerometer — keep quad level…", 0, 2000);
+    bf_ui_render(ui, &app, &audit);
+    assert_audit_clean("actions calibrating notice", &audit, 0);
+    bf_app_set_notice(&app, "Accelerometer calibration: Done", 0, 2000);
+    bf_ui_render(ui, &app, &audit);
+    assert_audit_clean("actions calibration done notice", &audit, 0);
+    app.notice[0] = 0;
+
+    /* E. Name Editor modal (including worst-case 16 wide 'W' characters!) & all 4 confirmation modals */
     app.tab = BF_TAB_STATUS;
     app.name_editing = 1;
     memset(app.name_buf, 'W', MSP_NAME_MAX_LEN);

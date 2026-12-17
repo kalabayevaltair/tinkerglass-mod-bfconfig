@@ -164,6 +164,26 @@ const char *msp_throttle_limit_name(uint8_t limit_type) {
     }
 }
 
+const char *msp_voltage_meter_source_name(uint8_t src) {
+    switch (src) {
+    case 0:  return "None";
+    case 1:  return "ADC";
+    case 2:  return "ESC";
+    default: return "Other";
+    }
+}
+
+const char *msp_current_meter_source_name(uint8_t src) {
+    switch (src) {
+    case 0:  return "None";
+    case 1:  return "ADC";
+    case 2:  return "Virtual";
+    case 3:  return "ESC";
+    case 4:  return "MSP";
+    default: return "Other";
+    }
+}
+
 void msp_format_arming_flags(uint32_t flags, char *out, size_t cap) {
     if (!out || cap == 0) return;
     if (flags == 0) {
@@ -220,9 +240,12 @@ const char *msp_err_str(int err) {
 int msp_is_write_cmd(uint8_t cmd) {
     switch (cmd) {
     case MSP_SET_NAME:
+    case MSP_SET_BATTERY_CONFIG:
     case MSP_SET_VTX_CONFIG:
     case MSP_SET_PID:
     case MSP_SET_RC_TUNING:
+    case MSP_ACC_CALIBRATION:
+    case MSP_SELECT_SETTING:
     case MSP_EEPROM_WRITE:
     case MSP_REBOOT:
         return 1;
@@ -590,6 +613,71 @@ int msp_encode_set_name(const char *name, uint8_t *out, size_t cap) {
     return (int)len;
 }
 
+int msp_decode_battery_config(const uint8_t *p, uint8_t len, msp_battery_config *out) {
+    if (!p || !out || len < 7) return MSP_ERR_PROTO;
+    memset(out, 0, sizeof *out);
+    uint8_t keep = len <= sizeof out->raw ? len : (uint8_t)sizeof out->raw;
+    memcpy(out->raw, p, keep);
+    out->raw_len = keep;
+
+    out->capacity_mah = read_u16_le(p + 3);
+    out->voltage_meter_source = p[5];
+    out->current_meter_source = p[6];
+    if (len >= 13) {
+        out->has_16bit_voltage = 1;
+        out->vbat_min_cell_cv  = read_u16_le(p + 7);
+        out->vbat_max_cell_cv  = read_u16_le(p + 9);
+        out->vbat_warn_cell_cv = read_u16_le(p + 11);
+    } else {
+        out->has_16bit_voltage = 0;
+        out->vbat_min_cell_cv  = (uint16_t)p[0] * 10u;
+        out->vbat_max_cell_cv  = (uint16_t)p[1] * 10u;
+        out->vbat_warn_cell_cv = (uint16_t)p[2] * 10u;
+    }
+    out->valid = 1;
+    return MSP_OK;
+}
+
+int msp_encode_set_battery_config(const msp_battery_config *bat, uint8_t *out, size_t cap) {
+    if (!bat || !out) return MSP_ERR_ARGS;
+    if (bat->vbat_min_cell_cv < MSP_BAT_CELL_MIN_CV || bat->vbat_min_cell_cv > MSP_BAT_CELL_MAX_CV)
+        return MSP_ERR_ARGS;
+    if (bat->vbat_max_cell_cv < MSP_BAT_CELL_MIN_CV || bat->vbat_max_cell_cv > MSP_BAT_CELL_MAX_CV)
+        return MSP_ERR_ARGS;
+    if (bat->vbat_warn_cell_cv < MSP_BAT_CELL_MIN_CV || bat->vbat_warn_cell_cv > MSP_BAT_CELL_MAX_CV)
+        return MSP_ERR_ARGS;
+
+    uint8_t min_len = bat->has_16bit_voltage ? 13 : 7;
+    uint8_t len = bat->raw_len >= min_len ? bat->raw_len : min_len;
+    if (len > sizeof bat->raw || cap < len) return MSP_ERR_ARGS;
+
+    memset(out, 0, len);
+    if (bat->raw_len > 0) {
+        uint8_t n = bat->raw_len < len ? bat->raw_len : len;
+        memcpy(out, bat->raw, n);
+    }
+    out[0] = (uint8_t)((bat->vbat_min_cell_cv + 5u) / 10u);
+    out[1] = (uint8_t)((bat->vbat_max_cell_cv + 5u) / 10u);
+    out[2] = (uint8_t)((bat->vbat_warn_cell_cv + 5u) / 10u);
+    write_u16_le(out + 3, bat->capacity_mah);
+    out[5] = bat->voltage_meter_source;
+    out[6] = bat->current_meter_source;
+    if (len >= 13 && bat->has_16bit_voltage) {
+        write_u16_le(out + 7, bat->vbat_min_cell_cv);
+        write_u16_le(out + 9, bat->vbat_max_cell_cv);
+        write_u16_le(out + 11, bat->vbat_warn_cell_cv);
+    }
+    return (int)len;
+}
+
+int msp_encode_select_setting(int is_rate, uint8_t profile_idx, uint8_t *out) {
+    if (!out) return MSP_ERR_ARGS;
+    uint8_t max_profiles = is_rate ? MSP_RATE_PROFILE_COUNT : MSP_PID_PROFILE_COUNT;
+    if (profile_idx >= max_profiles) return MSP_ERR_ARGS;
+    *out = is_rate ? (uint8_t)(MSP_RATEPROFILE_MASK | profile_idx) : profile_idx;
+    return 1;
+}
+
 /* ---- Serial transport ---------------------------------------------------- */
 
 static uint32_t g_next_session = 1;
@@ -922,6 +1010,22 @@ int msp_set_name(msp_conn *c, const char *name) {
     return msp_request(c, MSP_SET_NAME, buf, (uint8_t)len, NULL, c->timeout_ms);
 }
 
+int msp_get_battery_config(msp_conn *c, msp_battery_config *out) {
+    if (!c || !out) return MSP_ERR_ARGS;
+    msp_frame rx;
+    int rc = request_raw(c, MSP_BATTERY_CONFIG, NULL, 0, &rx, c->timeout_ms);
+    if (rc != MSP_OK) return rc;
+    return msp_decode_battery_config(rx.payload, rx.len, out);
+}
+
+int msp_set_battery_config(msp_conn *c, const msp_battery_config *bat) {
+    if (!c || !bat) return MSP_ERR_ARGS;
+    uint8_t buf[32];
+    int len = msp_encode_set_battery_config(bat, buf, sizeof buf);
+    if (len < 0) return len;
+    return msp_request(c, MSP_SET_BATTERY_CONFIG, buf, (uint8_t)len, NULL, c->timeout_ms);
+}
+
 int msp_get_analog(msp_conn *c, msp_analog_info *out) {
     if (!c || !out) return MSP_ERR_ARGS;
     msp_frame rx;
@@ -976,6 +1080,28 @@ int msp_set_pid(msp_conn *c, const msp_pid_config *pid) {
     int len = msp_encode_set_pid(pid, buf, sizeof buf);
     if (len < 0) return len;
     return msp_request(c, MSP_SET_PID, buf, (uint8_t)len, NULL, c->timeout_ms);
+}
+
+int msp_select_pid_profile(msp_conn *c, uint8_t profile_idx) {
+    if (!c) return MSP_ERR_ARGS;
+    uint8_t val = 0;
+    int len = msp_encode_select_setting(0, profile_idx, &val);
+    if (len < 0) return len;
+    return msp_request(c, MSP_SELECT_SETTING, &val, 1, NULL, c->timeout_ms);
+}
+
+int msp_select_rate_profile(msp_conn *c, uint8_t profile_idx) {
+    if (!c) return MSP_ERR_ARGS;
+    uint8_t val = 0;
+    int len = msp_encode_select_setting(1, profile_idx, &val);
+    if (len < 0) return len;
+    return msp_request(c, MSP_SELECT_SETTING, &val, 1, NULL, c->timeout_ms);
+}
+
+int msp_acc_calibration(msp_conn *c) {
+    if (!c) return MSP_ERR_ARGS;
+    msp_frame rx;
+    return msp_request(c, MSP_ACC_CALIBRATION, NULL, 0, &rx, MSP_ACC_CALIB_TIMEOUT_MS);
 }
 
 int msp_eeprom_write(msp_conn *c) {
