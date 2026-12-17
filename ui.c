@@ -292,6 +292,11 @@ static void recompute_rc_dirty(bf_app *app) {
                 app->rc_edit.expo[a] != app->rc_live.expo[a])
                 dirty = 1;
         }
+        if (app->rc_live.has_throttle_limit && app->rc_edit.has_throttle_limit) {
+            if (app->rc_edit.throttle_limit_type != app->rc_live.throttle_limit_type ||
+                app->rc_edit.throttle_limit_percent != app->rc_live.throttle_limit_percent)
+                dirty = 1;
+        }
     }
     app->rc_dirty = dirty;
 }
@@ -447,11 +452,24 @@ static void adjust_editing_value(bf_app *app, int delta) {
             app->vtx_edit.pit_mode = app->vtx_edit.pit_mode ? 0 : 1;
         }
         recompute_vtx_dirty(app);
-    } else if (app->tab == BF_TAB_RATES && app->rc_edit.valid && row < 9) {
-        int lo = 0, hi = 100;
-        uint8_t *vp = rate_field_ptr(&app->rc_edit, row, &lo, &hi);
-        if (vp) {
-            *vp = (uint8_t)clamp_int((int)*vp + delta, lo, hi);
+    } else if (app->tab == BF_TAB_RATES && app->rc_edit.valid) {
+        if (row < 9) {
+            int lo = 0, hi = 100;
+            uint8_t *vp = rate_field_ptr(&app->rc_edit, row, &lo, &hi);
+            if (vp) {
+                *vp = (uint8_t)clamp_int((int)*vp + delta, lo, hi);
+                recompute_rc_dirty(app);
+            }
+        } else if (row == BF_RATES_ROW_THR_TYPE && app->rc_edit.has_throttle_limit) {
+            int t = (int)app->rc_edit.throttle_limit_type + delta;
+            t = ((t % MSP_THR_LIMIT_COUNT) + MSP_THR_LIMIT_COUNT) % MSP_THR_LIMIT_COUNT;
+            app->rc_edit.throttle_limit_type = (uint8_t)t;
+            recompute_rc_dirty(app);
+        } else if (row == BF_RATES_ROW_THR_PCT && app->rc_edit.has_throttle_limit &&
+                   app->rc_edit.throttle_limit_type != MSP_THR_LIMIT_OFF) {
+            app->rc_edit.throttle_limit_percent = (uint8_t)clamp_int(
+                (int)app->rc_edit.throttle_limit_percent + delta,
+                MSP_THR_LIMIT_MIN_PCT, MSP_THR_LIMIT_MAX_PCT);
             recompute_rc_dirty(app);
         }
     } else if (app->tab == BF_TAB_PID && app->pid_edit.valid && row < 9) {
@@ -473,10 +491,16 @@ static void revert_editing_value(bf_app *app) {
         else if (row == 3) app->vtx_edit.pit_mode = (uint8_t)app->edit_orig;
         app->vtx_edit.freq_mhz = msp_vtx_freq_mhz(app->vtx_edit.band, app->vtx_edit.channel);
         recompute_vtx_dirty(app);
-    } else if (app->tab == BF_TAB_RATES && app->rc_edit.valid && row < 9) {
-        int lo = 0, hi = 100;
-        uint8_t *vp = rate_field_ptr(&app->rc_edit, row, &lo, &hi);
-        if (vp) *vp = (uint8_t)app->edit_orig;
+    } else if (app->tab == BF_TAB_RATES && app->rc_edit.valid) {
+        if (row < 9) {
+            int lo = 0, hi = 100;
+            uint8_t *vp = rate_field_ptr(&app->rc_edit, row, &lo, &hi);
+            if (vp) *vp = (uint8_t)app->edit_orig;
+        } else if (row == BF_RATES_ROW_THR_TYPE) {
+            app->rc_edit.throttle_limit_type = (uint8_t)app->edit_orig;
+        } else if (row == BF_RATES_ROW_THR_PCT) {
+            app->rc_edit.throttle_limit_percent = (uint8_t)app->edit_orig;
+        }
         recompute_rc_dirty(app);
     } else if (app->tab == BF_TAB_PID && app->pid_edit.valid && row < 9) {
         int lo = 0, hi = 250;
@@ -517,10 +541,21 @@ int bf_ui_handle_key(bf_app *app, int key, int64_t now_ms) {
 
     /* Value editing mode on VTX / Rates / PID rows. */
     if (app->editing) {
+        int row = app->sel[app->tab];
         if (key == TG_UI_LEFT)  { adjust_editing_value(app, -1); return 1; }
         if (key == TG_UI_RIGHT) { adjust_editing_value(app, +1); return 1; }
-        if (key == TG_UI_UP && app->tab != BF_TAB_VTX)   { adjust_editing_value(app, +10); return 1; }
-        if (key == TG_UI_DOWN && app->tab != BF_TAB_VTX) { adjust_editing_value(app, -10); return 1; }
+        if (key == TG_UI_UP || key == TG_UI_DOWN) {
+            int sign = key == TG_UI_UP ? 1 : -1;
+            if (app->tab == BF_TAB_RATES && row == BF_RATES_ROW_THR_PCT) {
+                adjust_editing_value(app, sign * 5);
+                return 1;
+            }
+            if (app->tab != BF_TAB_VTX && !(app->tab == BF_TAB_RATES && row == BF_RATES_ROW_THR_TYPE)) {
+                adjust_editing_value(app, sign * 10);
+                return 1;
+            }
+            return 0;
+        }
         if (key == TG_UI_OK) {
             app->editing = 0;
             return 1;
@@ -586,8 +621,30 @@ int bf_ui_handle_key(bf_app *app, int key, int64_t now_ms) {
         case BF_TAB_RATES:
             if (!app->connected) { bf_app_set_notice(app, "Connect FC over USB first", 1, now_ms); return 1; }
             if (!app->rc_edit.valid) { bf_app_set_notice(app, "Rates not loaded", 1, now_ms); return 1; }
-            if (row == 9) return apply_rates(app, 0, now_ms);
-            if (row == 10) return apply_rates(app, 1, now_ms);
+            if (row == BF_RATES_ROW_APPLY) return apply_rates(app, 0, now_ms);
+            if (row == BF_RATES_ROW_SAVE) return apply_rates(app, 1, now_ms);
+            if (row == BF_RATES_ROW_THR_TYPE) {
+                if (!app->rc_edit.has_throttle_limit) {
+                    bf_app_set_notice(app, "Throttle limit requires BF API >= 1.42", 1, now_ms);
+                    return 1;
+                }
+                app->edit_orig = app->rc_edit.throttle_limit_type;
+                app->editing = 1;
+                return 1;
+            }
+            if (row == BF_RATES_ROW_THR_PCT) {
+                if (!app->rc_edit.has_throttle_limit) {
+                    bf_app_set_notice(app, "Throttle limit requires BF API >= 1.42", 1, now_ms);
+                    return 1;
+                }
+                if (app->rc_edit.throttle_limit_type == MSP_THR_LIMIT_OFF) {
+                    bf_app_set_notice(app, "Set Throttle Limit to Scale or Clip first", 0, now_ms);
+                    return 1;
+                }
+                app->edit_orig = app->rc_edit.throttle_limit_percent;
+                app->editing = 1;
+                return 1;
+            }
             if (row < 9) {
                 int lo = 0, hi = 100;
                 uint8_t *vp = rate_field_ptr(&app->rc_edit, row, &lo, &hi);
@@ -1062,7 +1119,7 @@ static void render_param_grid_tab(tg_ui *ui, const bf_app *app, bf_ui_audit *aud
     rect_t hdr = { IX, top, IW, 38 };
     char htxt[128];
     if (!app->connected) {
-        snprintf(htxt, sizeof htxt, "Connect FC over USB to read and edit %s", is_pid ? "PID gains" : "Rates");
+        snprintf(htxt, sizeof htxt, "Connect FC over USB to read and edit %s", is_pid ? "PID gains" : "Rates & Throttle Limit");
     } else if (is_pid) {
         snprintf(htxt, sizeof htxt, "PID Profile #%u · Roll / Pitch / Yaw (range 0..250)",
                  (unsigned)app->status.pid_profile + 1u);
@@ -1078,9 +1135,9 @@ static void render_param_grid_tab(tg_ui *ui, const bf_app *app, bf_ui_audit *aud
     draw_text_left(ui, audit, 0, TG_FONT_SMALL, hdr.x + 4, hdr.y + (hdr.h - smh) / 2, hdr.w - bw - 24, hdr, htxt, C_MUTED);
 
     /* 9 parameter rows (3 axes x 3 params) */
-    int ry = top + 46;
-    int rh = 46;
-    int rg = 4;
+    int ry = is_pid ? top + 46 : top + 40;
+    int rh = is_pid ? 46 : 42;
+    int rg = is_pid ? 4 : 3;
     for (int i = 0; i < 9; i++) {
         int axis = i / 3;
         int col  = i % 3;
@@ -1136,25 +1193,135 @@ static void render_param_grid_tab(tg_ui *ui, const bf_app *app, bf_ui_audit *aud
                         val_area, r, vbuf, ed ? C_ACCENT : sel ? C_TEXT : C_MUTED);
     }
 
-    /* Row 9: Apply to RAM, Row 10: Save to EEPROM */
-    int ay = ry + 9 * (rh + rg) + 10;
-    const char *act_labels[2] = {
-        is_pid ? "Apply PID (MSP_SET_PID)" : "Apply Rates (MSP_SET_RC_TUNING)",
-        "Save to EEPROM (MSP_EEPROM_WRITE)",
+    if (is_pid) {
+        /* Row 9: Apply to RAM, Row 10: Save to EEPROM */
+        int ay = ry + 9 * (rh + rg) + 10;
+        const char *act_labels[2] = {
+            "Apply PID (MSP_SET_PID)",
+            "Save to EEPROM (MSP_EEPROM_WRITE)",
+        };
+        const char *act_tags[2] = { "OK", "SAVE" };
+        for (int j = 0; j < 2; j++) {
+            int idx = 9 + j;
+            rect_t r = { IX, ay + j * 66, IW, 58 };
+            int sel = (app->sel[tab] == idx);
+            draw_row_shell(ui, r, sel, 0, 0);
+            if (j == 1 && dirty && !sel) tg_ui_outline(ui, r.x, r.y, r.w, r.h, 14, 2, C_AMBER);
+            uint32_t fg = (app->connected && !app->status.armed) ? C_TEXT : C_MUTED;
+            uint32_t tc = (app->connected && !app->status.armed) ? (sel ? C_ACCENT : C_MUTED) : C_MUTED;
+            draw_text_left(ui, audit, 0, sel ? TG_FONT_STRONG : TG_FONT_BODY,
+                           r.x + 24, r.y + (r.h - sh) / 2, r.w - 180, r, act_labels[j], fg);
+            draw_text_right(ui, audit, 0, TG_FONT_STRONG, r.x + r.w - 24, r.y + (r.h - sh) / 2,
+                            130, r, act_tags[j], tc);
+        }
+        return;
+    }
+
+    /* Rates tab: Throttle Limit block (rows 9 & 10) below Roll/Pitch/Yaw */
+    int sep_y = ry + 9 * (rh + rg) + 3;
+    tg_ui_rect(ui, IX, sep_y, IW, 1, 0, C_LINE);
+
+    int ty = sep_y + 7;
+    int trh = 44;
+    int trg = 4;
+    int has_tl = loaded && app->rc_edit.has_throttle_limit;
+    int tl_active = has_tl && app->rc_edit.throttle_limit_type != MSP_THR_LIMIT_OFF;
+
+    /* Row 9: Throttle Limit type (Off / Scale / Clip) */
+    {
+        rect_t r = { IX, ty, IW, trh };
+        int sel = (app->sel[BF_TAB_RATES] == BF_RATES_ROW_THR_TYPE);
+        int ed  = sel && app->editing;
+        draw_row_shell(ui, r, sel, ed, 0);
+
+        rect_t tchip = { r.x + 16, r.y + (r.h - 38) / 2, 108, 38 };
+        tg_ui_rect(ui, tchip.x, tchip.y, tchip.w, tchip.h, 8, C_CHIP);
+        draw_text_center(ui, audit, 0, TG_FONT_SMALL, tchip, "THR", tl_active ? C_OK_GREEN : C_MUTED);
+        draw_text_left(ui, audit, 0, TG_FONT_SMALL, tchip.x + tchip.w + 18, r.y + (r.h - smh) / 2,
+                       360, r, "Throttle Limit", sel ? C_TEXT : C_MUTED);
+
+        char vbuf[32];
+        if (has_tl) {
+            const char *tname = msp_throttle_limit_name(app->rc_edit.throttle_limit_type);
+            snprintf(vbuf, sizeof vbuf, ed ? "‹ %s ›" : "%s", tname);
+        } else if (loaded) {
+            snprintf(vbuf, sizeof vbuf, "N/A");
+        } else {
+            snprintf(vbuf, sizeof vbuf, "---");
+        }
+        uint32_t vcol = ed ? C_ACCENT : tl_active ? C_OK_GREEN : sel ? C_TEXT : C_MUTED;
+        draw_text_right(ui, audit, 0, TG_FONT_MONO, r.x + r.w - 20, r.y + (r.h - mh) / 2,
+                        240, r, vbuf, vcol);
+    }
+
+    /* Row 10: Limit Percent (1..100%, dimmed & inactive when Throttle Limit is Off) */
+    {
+        rect_t r = { IX, ty + trh + trg, IW, trh };
+        int sel = (app->sel[BF_TAB_RATES] == BF_RATES_ROW_THR_PCT);
+        int ed  = sel && app->editing;
+        if (tl_active) {
+            draw_row_shell(ui, r, sel, ed, 0);
+        } else {
+            tg_ui_rect(ui, r.x, r.y, r.w, r.h, 14, C_SURFACE);
+            if (sel) {
+                tg_ui_outline(ui, r.x, r.y, r.w, r.h, 14, 2, C_MUTED);
+                tg_ui_rect(ui, r.x + 2, r.y + 8, 5, r.h - 16, 3, C_MUTED);
+            } else {
+                tg_ui_outline(ui, r.x, r.y, r.w, r.h, 14, 1, 0x10ffffffu);
+            }
+        }
+
+        rect_t tchip = { r.x + 16, r.y + (r.h - 38) / 2, 108, 38 };
+        tg_ui_rect(ui, tchip.x, tchip.y, tchip.w, tchip.h, 8, tl_active ? C_CHIP : C_CARD);
+        draw_text_center(ui, audit, 0, TG_FONT_SMALL, tchip, "THR", tl_active ? C_OK_GREEN : C_MUTED);
+        draw_text_left(ui, audit, 0, TG_FONT_SMALL, tchip.x + tchip.w + 18, r.y + (r.h - smh) / 2,
+                       360, r, "Limit Percent", (tl_active && sel) ? C_TEXT : C_MUTED);
+
+        int pct = has_tl ? (int)app->rc_edit.throttle_limit_percent : 0;
+        char vbuf[32];
+        if (has_tl) {
+            snprintf(vbuf, sizeof vbuf, ed ? "‹ %3d%% ›" : "%3d%%", pct);
+        } else if (loaded) {
+            snprintf(vbuf, sizeof vbuf, "N/A");
+        } else {
+            snprintf(vbuf, sizeof vbuf, "---");
+        }
+
+        int bar_w = 280;
+        int bar_h = 10;
+        int val_area = 180;
+        int bar_x = r.x + r.w - 20 - val_area - 20 - bar_w;
+        int bar_y = r.y + (r.h - bar_h) / 2;
+        tg_ui_rect(ui, bar_x, bar_y, bar_w, bar_h, 5, C_BAR_TRACK);
+        if (has_tl) {
+            int fill = (pct * bar_w) / MSP_THR_LIMIT_MAX_PCT;
+            if (fill > bar_w) fill = bar_w;
+            if (fill > 0) tg_ui_rect(ui, bar_x, bar_y, fill, bar_h, 5,
+                                     ed ? C_ACCENT : tl_active ? C_OK_GREEN : C_CHIP);
+        }
+        uint32_t vcol = ed ? C_ACCENT : (tl_active && sel) ? C_TEXT : tl_active ? C_OK_GREEN : C_MUTED;
+        draw_text_right(ui, audit, 0, TG_FONT_MONO, r.x + r.w - 20, r.y + (r.h - mh) / 2,
+                        val_area, r, vbuf, vcol);
+    }
+
+    /* Rows 11 & 12: Side-by-side Apply Rates and Save to EEPROM buttons (zero scroll) */
+    int ay = ty + 2 * trh + trg + 12;
+    int bw_act = (IW - 16) / 2;
+    const struct { int idx; const char *label; const char *tag; } racts[2] = {
+        { BF_RATES_ROW_APPLY, "Apply Rates",    "OK"   },
+        { BF_RATES_ROW_SAVE,  "Save to EEPROM", "SAVE" },
     };
-    const char *act_tags[2] = { "OK", "SAVE" };
     for (int j = 0; j < 2; j++) {
-        int idx = 9 + j;
-        rect_t r = { IX, ay + j * 66, IW, 58 };
-        int sel = (app->sel[tab] == idx);
+        rect_t r = { IX + j * (bw_act + 16), ay, bw_act, 58 };
+        int sel = (app->sel[BF_TAB_RATES] == racts[j].idx);
         draw_row_shell(ui, r, sel, 0, 0);
         if (j == 1 && dirty && !sel) tg_ui_outline(ui, r.x, r.y, r.w, r.h, 14, 2, C_AMBER);
         uint32_t fg = (app->connected && !app->status.armed) ? C_TEXT : C_MUTED;
         uint32_t tc = (app->connected && !app->status.armed) ? (sel ? C_ACCENT : C_MUTED) : C_MUTED;
         draw_text_left(ui, audit, 0, sel ? TG_FONT_STRONG : TG_FONT_BODY,
-                       r.x + 24, r.y + (r.h - sh) / 2, r.w - 180, r, act_labels[j], fg);
+                       r.x + 24, r.y + (r.h - sh) / 2, r.w - 150, r, racts[j].label, fg);
         draw_text_right(ui, audit, 0, TG_FONT_STRONG, r.x + r.w - 24, r.y + (r.h - sh) / 2,
-                        130, r, act_tags[j], tc);
+                        110, r, racts[j].tag, tc);
     }
 }
 
@@ -1215,7 +1382,11 @@ static void render_footer(tg_ui *ui, const bf_app *app, bf_ui_audit *audit, int 
         : app->editing
             ? (app->tab == BF_TAB_VTX
                 ? "EDITING: LEFT/RIGHT Change value   ·   OK Done   ·   BACK Cancel"
-                : "EDITING: LEFT/RIGHT +/-1   ·   UP/DOWN +/-10   ·   OK Done   ·   BACK Cancel")
+                : (app->tab == BF_TAB_RATES && app->sel[BF_TAB_RATES] == BF_RATES_ROW_THR_TYPE)
+                    ? "EDITING: LEFT/RIGHT Off / Scale / Clip   ·   OK Done   ·   BACK Cancel"
+                    : (app->tab == BF_TAB_RATES && app->sel[BF_TAB_RATES] == BF_RATES_ROW_THR_PCT)
+                        ? "EDITING: LEFT/RIGHT +/-1%   ·   UP/DOWN +/-5%   ·   OK Done   ·   BACK Cancel"
+                        : "EDITING: LEFT/RIGHT +/-1   ·   UP/DOWN +/-10   ·   OK Done   ·   BACK Cancel")
             : "LEFT/RIGHT Tabs   ·   UP/DOWN Row   ·   OK Edit / Apply   ·   BACK Exit";
     draw_text_left(ui, audit, layer, TG_FONT_SMALL, bar.x, bar.y + (bar.h - smh) / 2, bar.w, bar,
                    hint, (app->editing || app->confirm_kind != BF_CONFIRM_NONE) ? C_ACCENT : C_MUTED);

@@ -1,6 +1,6 @@
 # BF Configurator (`bfconfig`)
 
-Native Betaflight MSP v1 configurator for **DJI Goggles 3** (`tinkerglass` schema-3 mod, `v0.1.0`).
+Native Betaflight MSP v1 configurator for **DJI Goggles 3** (`tinkerglass` schema-3 mod, `v0.1.1`).
 
 > **Status:** **Alpha / host-tested via mock FC + ASan/UBSan (awaiting live USB-C OTG test on Goggles 3).**
 > Always remove propellers before connecting a flight controller over USB or changing configuration.
@@ -21,11 +21,11 @@ Runs as a lightweight standalone C binary using `tg_ui` (popup card over `core.d
 |---|---|
 | ![PID](screenshots/05-pid.png) | ![Actions](screenshots/06-actions.png) |
 
-## Features (`v0.1.0`)
+## Features (`v0.1.1`)
 
 - **Status:** serial port state (`Waiting for USB FC…` / `Connected`), Betaflight variant/version/API & board target (`MSP_API_VERSION`, `MSP_FC_VARIANT`, `MSP_FC_VERSION`, `MSP_BOARD_INFO`), battery voltage/current/mAh/RSSI (`MSP_ANALOG`), CPU load & active profiles, and decoded arming disable flags (`MSP_STATUS_EX` with `MSP_STATUS` fallback).
 - **VTX:** read and edit band (`A/B/E/F/R`), channel (`1–8`), power level, and Pit Mode (`MSP_VTX_CONFIG` / `MSP_SET_VTX_CONFIG`, preserving the FC's VTX table untouched) with explicit `Apply` and `Save to EEPROM` (`MSP_EEPROM_WRITE`).
-- **Rates:** Roll / Pitch / Yaw `RC Rate`, `Super Rate`, `Expo` (`MSP_RC_TUNING` / `MSP_SET_RC_TUNING`), preserving untouched TPA, throttle, and rate-limit fields verbatim.
+- **Rates & Throttle Limit:** Roll / Pitch / Yaw `RC Rate`, `Super Rate`, `Expo` plus **Throttle Limit** (`Off` / `Scale` / `Clip`, `1–100%` with `±1%` on `LEFT/RIGHT` and `±5%` on `UP/DOWN`) via `MSP_RC_TUNING` / `MSP_SET_RC_TUNING` (API 1.42+), preserving untouched TPA, throttle mid/expo, and rate-limit fields verbatim.
 - **PID:** Roll / Pitch / Yaw `P`, `I`, `D` (`MSP_PID` / `MSP_SET_PID`), preserving non-RPY PID slots verbatim.
 - **Actions:** `Save to EEPROM`, `Reboot FC`, and `Enter DFU` — each gated by a dedicated confirmation dialog (defaulting to `Cancel` for `Reboot FC` and `Enter DFU`).
 - **ARMED Write-Lock Safety Interlock:** every `SET_*`, `MSP_EEPROM_WRITE`, and `MSP_REBOOT` (firmware or DFU) freshly queries FC arming status right before sending on the wire and fails closed (`Blocked: FC is ARMED`) if the aircraft is armed or status cannot be verified.
@@ -36,7 +36,7 @@ Runs as a lightweight standalone C binary using `tg_ui` (popup card over `core.d
 | Input | Browse Mode | Edit Mode | Confirmation Dialog |
 |---|---|---|---|
 | `LEFT` / `RIGHT` | Switch tabs (`Status` / `VTX` / `Rates` / `PID` / `Actions`) | Adjust value (`-1` / `+1`) | Switch `Confirm` / `Cancel` |
-| `UP` / `DOWN` | Select row | Coarse adjust (`+10` / `-10` on Rates/PID) | — |
+| `UP` / `DOWN` | Select row | Coarse adjust (`±5%` on Throttle Limit %, `±10` on Rates/PID) | — |
 | `OK` | Edit row / Toggle Pit Mode / Apply / Open dialog | Commit edit locally | Execute selected button |
 | `BACK` | Exit app | Cancel edit & restore previous value | Cancel dialog |
 

@@ -3,9 +3,9 @@
   "sdk": "^1.0.0",
   "id": "bfconfig",
   "name": "BF Configurator",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "summary": "Native Betaflight configurator over USB MSP for DJI Goggles 3.",
-  "description": "Connects directly to a Betaflight flight controller over USB serial (MSP v1 at 115200 8N1) using a lightweight native C UI driven by the goggles' 5-way joystick. Inspect FC version, battery voltage, and arming disable flags; edit VTX band/channel/power/Pit Mode, Rates, and PIDs; and run EEPROM save, Reboot, or DFU with confirmation and an armed-state write interlock.",
+  "description": "Connects directly to a Betaflight flight controller over USB serial (MSP v1 at 115200 8N1) using a lightweight native C UI driven by the goggles' 5-way joystick. Inspect FC version, battery voltage, and arming disable flags; edit VTX band/channel/power/Pit Mode, Rates, Throttle Limit (Off/Scale/Clip, 1-100%), and PIDs; and run EEPROM save, Reboot, or DFU with confirmation and an armed-state write interlock.",
   "authors": ["kalabayevaltair"],
   "license": "AGPL-3.0-or-later",
   "links": {

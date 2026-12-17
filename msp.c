@@ -155,6 +155,15 @@ const char *msp_rates_type_name(uint8_t rates_type) {
     }
 }
 
+const char *msp_throttle_limit_name(uint8_t limit_type) {
+    switch (limit_type) {
+    case MSP_THR_LIMIT_OFF:   return "Off";
+    case MSP_THR_LIMIT_SCALE: return "Scale";
+    case MSP_THR_LIMIT_CLIP:  return "Clip";
+    default:                  return "Unknown";
+    }
+}
+
 void msp_format_arming_flags(uint32_t flags, char *out, size_t cap) {
     if (!out || cap == 0) return;
     if (flags == 0) {
@@ -460,6 +469,18 @@ int msp_decode_rc_tuning(const uint8_t *p, uint8_t len, msp_rc_tuning *out) {
     out->rc_rate[MSP_AXIS_YAW]      = len >= 12 ? p[11] : p[0];
     out->rc_rate[MSP_AXIS_PITCH]    = len >= 13 ? p[12] : p[0];
     out->expo[MSP_AXIS_PITCH]       = len >= 14 ? p[13] : p[1];
+    if (len >= 16) {
+        out->has_throttle_limit = 1;
+        out->throttle_limit_type = p[14] < MSP_THR_LIMIT_COUNT ? p[14] : MSP_THR_LIMIT_OFF;
+        uint8_t pct = p[15];
+        if (pct < MSP_THR_LIMIT_MIN_PCT) pct = MSP_THR_LIMIT_MIN_PCT;
+        if (pct > MSP_THR_LIMIT_MAX_PCT) pct = MSP_THR_LIMIT_MAX_PCT;
+        out->throttle_limit_percent = pct;
+    } else {
+        out->has_throttle_limit = 0;
+        out->throttle_limit_type = MSP_THR_LIMIT_OFF;
+        out->throttle_limit_percent = MSP_THR_LIMIT_MAX_PCT;
+    }
     out->rates_type                 = len >= 23 ? p[22] : 0;
     out->valid = 1;
     return MSP_OK;
@@ -467,7 +488,14 @@ int msp_decode_rc_tuning(const uint8_t *p, uint8_t len, msp_rc_tuning *out) {
 
 int msp_encode_set_rc_tuning(const msp_rc_tuning *rc, uint8_t *out, size_t cap) {
     if (!rc || !out) return MSP_ERR_ARGS;
-    uint8_t len = rc->raw_len >= 14 ? rc->raw_len : 14;
+    if (rc->has_throttle_limit) {
+        if (rc->throttle_limit_type >= MSP_THR_LIMIT_COUNT) return MSP_ERR_ARGS;
+        if (rc->throttle_limit_percent < MSP_THR_LIMIT_MIN_PCT ||
+            rc->throttle_limit_percent > MSP_THR_LIMIT_MAX_PCT)
+            return MSP_ERR_ARGS;
+    }
+    uint8_t min_len = rc->has_throttle_limit ? 16 : 14;
+    uint8_t len = rc->raw_len >= min_len ? rc->raw_len : min_len;
     if (len > sizeof rc->raw || cap < len) return MSP_ERR_ARGS;
     memset(out, 0, len);
     if (rc->raw_len > 0) {
@@ -483,6 +511,10 @@ int msp_encode_set_rc_tuning(const msp_rc_tuning *rc, uint8_t *out, size_t cap) 
     out[11] = rc->rc_rate[MSP_AXIS_YAW];
     out[12] = rc->rc_rate[MSP_AXIS_PITCH];
     out[13] = rc->expo[MSP_AXIS_PITCH];
+    if (len >= 16 && rc->has_throttle_limit) {
+        out[14] = rc->throttle_limit_type;
+        out[15] = rc->throttle_limit_percent;
+    }
     if (len >= 23) out[22] = rc->rates_type;
     return (int)len;
 }

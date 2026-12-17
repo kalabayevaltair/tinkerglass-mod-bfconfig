@@ -41,9 +41,15 @@ enum bf_confirm_kind {
 /* Row counts per tab. */
 #define BF_STATUS_ROWS  1
 #define BF_VTX_ROWS     6
-#define BF_RATES_ROWS   11
+#define BF_RATES_ROWS   13
 #define BF_PID_ROWS     11
 #define BF_ACTIONS_ROWS 3
+
+/* Special row indices on the Rates tab (0..8 are Roll/Pitch/Yaw RC Rate, Super Rate, Expo). */
+#define BF_RATES_ROW_THR_TYPE 9
+#define BF_RATES_ROW_THR_PCT  10
+#define BF_RATES_ROW_APPLY    11
+#define BF_RATES_ROW_SAVE     12
 
 typedef struct {
     msp_conn msp;

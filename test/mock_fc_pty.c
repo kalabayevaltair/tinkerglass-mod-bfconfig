@@ -24,11 +24,12 @@
 
 static void print_stats(mock_fc *fc) {
     pthread_mutex_lock(&fc->mu);
-    printf("STATS band=%u ch=%u pwr=%u pit=%u r_rc=%u r_sr=%u r_ex=%u p_r=%u i_r=%u d_r=%u "
+    printf("STATS band=%u ch=%u pwr=%u pit=%u r_rc=%u r_sr=%u r_ex=%u tl_type=%u tl_pct=%u p_r=%u i_r=%u d_r=%u "
            "set_vtx=%d set_rc=%d set_pid=%d eeprom=%d reboot=%d dfu=%d writes=%d armed=%d\n",
            (unsigned)fc->vtx_eeprom.band, (unsigned)fc->vtx_eeprom.channel,
            (unsigned)fc->vtx_eeprom.power, (unsigned)fc->vtx_eeprom.pit_mode,
            (unsigned)fc->rc_eeprom[0], (unsigned)fc->rc_eeprom[2], (unsigned)fc->rc_eeprom[1],
+           (unsigned)fc->rc_eeprom[14], (unsigned)fc->rc_eeprom[15],
            (unsigned)fc->pid_eeprom[0], (unsigned)fc->pid_eeprom[1], (unsigned)fc->pid_eeprom[2],
            fc->set_vtx_count, fc->set_rc_tuning_count, fc->set_pid_count,
            fc->eeprom_write_count, fc->reboot_count, fc->dfu_count,

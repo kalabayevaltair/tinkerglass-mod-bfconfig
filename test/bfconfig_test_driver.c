@@ -100,6 +100,31 @@ static void test_msp_parser_valid_and_bounds(void) {
     CHECK(msp_decode_status(MSP_STATUS_EX, crafted_status, sizeof crafted_status, &st) == MSP_OK);
     CHECK(st.armed == 1 && st.has_extended == 0);
 
+    /* RC tuning throttle limit decode/encode bounds (legacy 14-byte vs API 1.42+ 24-byte) */
+    uint8_t rc14[14] = { 100, 10, 70, 70, 65, 35, 50, 20, 0x46, 0x05, 5, 100, 100, 10 };
+    CHECK(msp_decode_rc_tuning(rc14, sizeof rc14, &rc) == MSP_OK);
+    CHECK(rc.has_throttle_limit == 0 && rc.throttle_limit_type == MSP_THR_LIMIT_OFF && rc.throttle_limit_percent == 100);
+
+    uint8_t rc24[24];
+    memset(rc24, 0, sizeof rc24);
+    memcpy(rc24, rc14, sizeof rc14);
+    rc24[14] = 99; /* invalid type -> clamped to Off */
+    rc24[15] = 0;  /* invalid 0% -> clamped to 1% */
+    CHECK(msp_decode_rc_tuning(rc24, sizeof rc24, &rc) == MSP_OK);
+    CHECK(rc.has_throttle_limit == 1 && rc.throttle_limit_type == MSP_THR_LIMIT_OFF && rc.throttle_limit_percent == 1);
+
+    uint8_t enc_rc[32];
+    rc.throttle_limit_type = 3; /* invalid */
+    CHECK(msp_encode_set_rc_tuning(&rc, enc_rc, sizeof enc_rc) == MSP_ERR_ARGS);
+    rc.throttle_limit_type = MSP_THR_LIMIT_SCALE;
+    rc.throttle_limit_percent = 0; /* invalid */
+    CHECK(msp_encode_set_rc_tuning(&rc, enc_rc, sizeof enc_rc) == MSP_ERR_ARGS);
+    rc.throttle_limit_percent = 101; /* invalid */
+    CHECK(msp_encode_set_rc_tuning(&rc, enc_rc, sizeof enc_rc) == MSP_ERR_ARGS);
+    rc.throttle_limit_percent = 80;
+    CHECK(msp_encode_set_rc_tuning(&rc, enc_rc, sizeof enc_rc) == 24);
+    CHECK(enc_rc[14] == MSP_THR_LIMIT_SCALE && enc_rc[15] == 80);
+
     printf("  [ok] msp parser valid & bounds\n");
 }
 
@@ -215,6 +240,8 @@ static void test_armed_barrier_blocks_all_writes(void) {
     vtx.band = 1; vtx.channel = 2;
     CHECK(msp_set_vtx_config(&conn, &vtx) == MSP_ERR_ARMED);
     rct.rc_rate[0] = 150;
+    rct.throttle_limit_type = MSP_THR_LIMIT_CLIP;
+    rct.throttle_limit_percent = 70;
     CHECK(msp_set_rc_tuning(&conn, &rct) == MSP_ERR_ARMED);
     pid.p[0] = 80;
     CHECK(msp_set_pid(&conn, &pid) == MSP_ERR_ARMED);
@@ -278,10 +305,11 @@ static void test_read_modify_set_eeprom_cycle_pty(void) {
     CHECK(msp_set_vtx_config(&conn, &vtx) == MSP_OK);
     CHECK(msp_eeprom_write(&conn) == MSP_OK);
 
-    /* Rates: read -> modify -> SET -> EEPROM_WRITE + check untouched sentinel bytes */
+    /* Rates + Throttle Limit: read -> modify -> SET -> EEPROM_WRITE + check untouched sentinel bytes */
     msp_rc_tuning rct;
     CHECK(msp_get_rc_tuning(&conn, &rct) == MSP_OK);
     CHECK(rct.rc_rate[MSP_AXIS_ROLL] == 100 && rct.super_rate[MSP_AXIS_PITCH] == 70 && rct.expo[MSP_AXIS_YAW] == 5);
+    CHECK(rct.has_throttle_limit == 1 && rct.throttle_limit_type == MSP_THR_LIMIT_SCALE && rct.throttle_limit_percent == 95);
     rct.rc_rate[MSP_AXIS_ROLL] = 115;
     rct.super_rate[MSP_AXIS_ROLL] = 75;
     rct.expo[MSP_AXIS_ROLL] = 15;
@@ -291,6 +319,8 @@ static void test_read_modify_set_eeprom_cycle_pty(void) {
     rct.rc_rate[MSP_AXIS_YAW] = 108;
     rct.super_rate[MSP_AXIS_YAW] = 68;
     rct.expo[MSP_AXIS_YAW] = 12;
+    rct.throttle_limit_type = MSP_THR_LIMIT_CLIP;
+    rct.throttle_limit_percent = 75;
     CHECK(msp_set_rc_tuning(&conn, &rct) == MSP_OK);
     CHECK(msp_eeprom_write(&conn) == MSP_OK);
 
@@ -319,8 +349,9 @@ static void test_read_modify_set_eeprom_cycle_pty(void) {
     CHECK(rc_after.rc_rate[MSP_AXIS_ROLL] == 115 && rc_after.super_rate[MSP_AXIS_ROLL] == 75 && rc_after.expo[MSP_AXIS_ROLL] == 15);
     CHECK(rc_after.rc_rate[MSP_AXIS_PITCH] == 112 && rc_after.super_rate[MSP_AXIS_PITCH] == 74 && rc_after.expo[MSP_AXIS_PITCH] == 14);
     CHECK(rc_after.rc_rate[MSP_AXIS_YAW] == 108 && rc_after.super_rate[MSP_AXIS_YAW] == 68 && rc_after.expo[MSP_AXIS_YAW] == 12);
-    /* Verify untouched RC tuning sentinel bytes (TPA, throttle mid/expo, throttle hover) survived! */
-    CHECK(rc_after.raw[5] == 35 && rc_after.raw[6] == 50 && rc_after.raw[7] == 20 && rc_after.raw[15] == 95 && rc_after.raw[23] == 35);
+    CHECK(rc_after.has_throttle_limit == 1 && rc_after.throttle_limit_type == MSP_THR_LIMIT_CLIP && rc_after.throttle_limit_percent == 75);
+    /* Verify untouched RC tuning sentinel bytes (TPA, throttle mid/expo, rate limits, throttle hover) survived! */
+    CHECK(rc_after.raw[5] == 35 && rc_after.raw[6] == 50 && rc_after.raw[7] == 20 && rc_after.raw[23] == 35);
 
     msp_pid_config pid_after;
     CHECK(msp_get_pid(&conn, &pid_after) == MSP_OK);
@@ -425,8 +456,53 @@ static void test_ui_joystick_flows_and_safety(void) {
     bf_ui_handle_key(&app, TG_UI_OK, 1140);
     CHECK(app.vtx_dirty == 0 && app.vtx_live.channel == 6 && app.vtx_live.pit_mode == 1);
 
+    /* Switch to Rates tab -> test Throttle Limit editing, Off-lock on Limit Percent, +/-1% & +/-5% steps, and Save */
+    bf_ui_handle_key(&app, TG_UI_RIGHT, 1150); /* Rates */
+    CHECK(app.tab == BF_TAB_RATES);
+    app.sel[BF_TAB_RATES] = BF_RATES_ROW_THR_TYPE;
+    CHECK(app.rc_edit.throttle_limit_type == MSP_THR_LIMIT_SCALE);
+    bf_ui_handle_key(&app, TG_UI_OK, 1155);
+    CHECK(app.editing == 1);
+    bf_ui_handle_key(&app, TG_UI_LEFT, 1160); /* Scale -> Off */
+    CHECK(app.rc_edit.throttle_limit_type == MSP_THR_LIMIT_OFF && app.rc_dirty == 1);
+    bf_ui_handle_key(&app, TG_UI_OK, 1165); /* Commit Off locally */
+    CHECK(app.editing == 0);
+
+    /* Move to Limit Percent while Off -> OK MUST NOT enter edit mode */
+    bf_ui_handle_key(&app, TG_UI_DOWN, 1170);
+    CHECK(app.sel[BF_TAB_RATES] == BF_RATES_ROW_THR_PCT);
+    bf_ui_handle_key(&app, TG_UI_OK, 1175);
+    CHECK(app.editing == 0);
+
+    /* Switch Throttle Limit back to Clip, then edit Limit Percent with -5% (DOWN) and -1% (LEFT) + BACK revert test */
+    bf_ui_handle_key(&app, TG_UI_UP, 1180);
+    bf_ui_handle_key(&app, TG_UI_OK, 1182);
+    bf_ui_handle_key(&app, TG_UI_LEFT, 1184); /* Off -> Clip (wraps) */
+    bf_ui_handle_key(&app, TG_UI_OK, 1186);
+    CHECK(app.rc_edit.throttle_limit_type == MSP_THR_LIMIT_CLIP);
+
+    bf_ui_handle_key(&app, TG_UI_DOWN, 1188); /* row 10 Limit Percent */
+    bf_ui_handle_key(&app, TG_UI_OK, 1190);
+    CHECK(app.editing == 1);
+    bf_ui_handle_key(&app, TG_UI_DOWN, 1192); /* 95 -> 90 (-5%) */
+    bf_ui_handle_key(&app, TG_UI_LEFT, 1194); /* 90 -> 89 (-1%) */
+    CHECK(app.rc_edit.throttle_limit_percent == 89);
+    bf_ui_handle_key(&app, TG_UI_BACK, 1196); /* Revert -> 95 */
+    CHECK(app.editing == 0 && app.rc_edit.throttle_limit_percent == 95);
+
+    bf_ui_handle_key(&app, TG_UI_OK, 1197);
+    bf_ui_handle_key(&app, TG_UI_DOWN, 1198); /* 95 -> 90 */
+    bf_ui_handle_key(&app, TG_UI_DOWN, 1199); /* 90 -> 85 */
+    bf_ui_handle_key(&app, TG_UI_RIGHT, 1200); /* 85 -> 86 */
+    bf_ui_handle_key(&app, TG_UI_OK, 1201);
+    CHECK(app.rc_edit.throttle_limit_percent == 86 && app.rc_dirty == 1);
+    bf_ui_handle_key(&app, TG_UI_DOWN, 1202); /* row 11 Apply Rates */
+    bf_ui_handle_key(&app, TG_UI_DOWN, 1203); /* row 12 Save to EEPROM */
+    bf_ui_handle_key(&app, TG_UI_OK, 1204);
+    CHECK(app.rc_dirty == 0 && app.rc_live.throttle_limit_type == MSP_THR_LIMIT_CLIP &&
+          app.rc_live.throttle_limit_percent == 86);
+
     /* Switch to Actions tab -> test Reboot confirm modal Cancel default & Confirm DFU */
-    bf_ui_handle_key(&app, TG_UI_RIGHT, 1200); /* Rates */
     bf_ui_handle_key(&app, TG_UI_RIGHT, 1210); /* PID */
     bf_ui_handle_key(&app, TG_UI_RIGHT, 1220); /* Actions */
     CHECK(app.tab == BF_TAB_ACTIONS);
@@ -463,7 +539,7 @@ static void test_ui_joystick_flows_and_safety(void) {
     CHECK(app.connected == 0); /* disconnected for DFU */
 
     pthread_mutex_lock(&fc.mu);
-    CHECK(fc.set_vtx_count == 1 && fc.eeprom_write_count == 1 && fc.dfu_count == 1);
+    CHECK(fc.set_vtx_count == 1 && fc.set_rc_tuning_count == 1 && fc.eeprom_write_count == 2 && fc.dfu_count == 1);
     pthread_mutex_unlock(&fc.mu);
 
     /* BACK on main screen sets quit = 1 */
@@ -577,6 +653,21 @@ static void test_ui_layout_no_text_overlap(void) {
     app.tab = BF_TAB_RATES; app.sel[BF_TAB_RATES] = 4;
     bf_ui_render(ui, &app, &audit);
     assert_audit_clean("editing Rates", &audit, 0);
+
+    app.sel[BF_TAB_RATES] = BF_RATES_ROW_THR_TYPE;
+    bf_ui_render(ui, &app, &audit);
+    assert_audit_clean("editing Rates Throttle Limit type", &audit, 0);
+
+    app.sel[BF_TAB_RATES] = BF_RATES_ROW_THR_PCT;
+    bf_ui_render(ui, &app, &audit);
+    assert_audit_clean("editing Rates Throttle Limit percent", &audit, 0);
+
+    app.editing = 0;
+    app.rc_edit.throttle_limit_type = MSP_THR_LIMIT_OFF;
+    bf_ui_render(ui, &app, &audit);
+    assert_audit_clean("Rates Throttle Limit Off (dimmed percent)", &audit, 0);
+    app.rc_edit.throttle_limit_type = MSP_THR_LIMIT_SCALE;
+    app.editing = 1;
 
     app.tab = BF_TAB_PID; app.sel[BF_TAB_PID] = 8;
     bf_ui_render(ui, &app, &audit);

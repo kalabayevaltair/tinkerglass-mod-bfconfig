@@ -151,10 +151,24 @@ enum msp_axis {
     MSP_AXIS_COUNT = 3,
 };
 
+/* Betaflight MSP_RC_TUNING throttle_limit_type values (API >= 1.42). */
+enum msp_throttle_limit_type {
+    MSP_THR_LIMIT_OFF   = 0,
+    MSP_THR_LIMIT_SCALE = 1,
+    MSP_THR_LIMIT_CLIP  = 2,
+    MSP_THR_LIMIT_COUNT = 3,
+};
+
+#define MSP_THR_LIMIT_MIN_PCT 1
+#define MSP_THR_LIMIT_MAX_PCT 100
+
 typedef struct {
     uint8_t rc_rate[MSP_AXIS_COUNT];
     uint8_t super_rate[MSP_AXIS_COUNT];
     uint8_t expo[MSP_AXIS_COUNT];
+    uint8_t throttle_limit_type;     /* MSP_THR_LIMIT_* */
+    uint8_t throttle_limit_percent;  /* 1..100 */
+    int has_throttle_limit;          /* 1 when payload length >= 16 (API >= 1.42) */
     uint8_t rates_type;
     uint8_t raw[32];
     uint8_t raw_len;
@@ -215,6 +229,7 @@ uint16_t msp_vtx_freq_mhz(uint8_t band, uint8_t channel);
 uint8_t msp_vtx_max_power(const msp_vtx_config *cfg);
 const char *msp_vtx_type_name(uint8_t vtx_type);
 const char *msp_rates_type_name(uint8_t rates_type);
+const char *msp_throttle_limit_name(uint8_t limit_type);
 void msp_format_arming_flags(uint32_t flags, char *out, size_t cap);
 
 /* ---- Serial transport & guarded MSP RPCs --------------------------------- */
