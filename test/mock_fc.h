@@ -48,6 +48,9 @@ typedef struct {
     int16_t amperage_ca;
 
     /* Active RAM config vs persisted EEPROM config */
+    char name_ram[MSP_NAME_MAX_LEN + 1];
+    char name_eeprom[MSP_NAME_MAX_LEN + 1];
+
     msp_vtx_config vtx_ram;
     msp_vtx_config vtx_eeprom;
 
@@ -67,6 +70,7 @@ typedef struct {
 
     /* Received command counters */
     int get_status_count;
+    int set_name_count;
     int set_vtx_count;
     int set_rc_tuning_count;
     int set_pid_count;

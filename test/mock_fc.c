@@ -131,6 +131,26 @@ static void handle_frame(mock_fc *fc, int fd, const msp_frame *req, int *drop_af
         break;
     }
 
+    case MSP_NAME: {
+        size_t nlen = strlen(fc->name_ram);
+        if (nlen > MSP_NAME_MAX_LEN) nlen = MSP_NAME_MAX_LEN;
+        if (nlen > 0) memcpy(out, fc->name_ram, nlen);
+        olen = (uint8_t)nlen;
+        break;
+    }
+
+    case MSP_SET_NAME:
+        fc->set_name_count++;
+        fc->total_write_cmds++;
+        if (req->len > MSP_NAME_MAX_LEN) {
+            dir = MSP_DIR_ERROR;
+            break;
+        }
+        if (req->len > 0) memcpy(fc->name_ram, req->payload, req->len);
+        fc->name_ram[req->len] = 0;
+        olen = 0;
+        break;
+
     case MSP_STATUS_EX:
         fc->get_status_count++;
         if (fc->reject_status_ex) {
@@ -261,6 +281,7 @@ static void handle_frame(mock_fc *fc, int fd, const msp_frame *req, int *drop_af
     case MSP_EEPROM_WRITE:
         fc->eeprom_write_count++;
         fc->total_write_cmds++;
+        snprintf(fc->name_eeprom, sizeof fc->name_eeprom, "%s", fc->name_ram);
         fc->vtx_eeprom = fc->vtx_ram;
         memcpy(fc->rc_eeprom, fc->rc_ram, sizeof fc->rc_ram);
         memcpy(fc->pid_eeprom, fc->pid_ram, sizeof fc->pid_ram);
@@ -274,6 +295,7 @@ static void handle_frame(mock_fc *fc, int fd, const msp_frame *req, int *drop_af
         } else {
             fc->reboot_count++;
             /* Firmware reboot discards unsaved RAM changes and reloads EEPROM. */
+            snprintf(fc->name_ram, sizeof fc->name_ram, "%s", fc->name_eeprom);
             fc->vtx_ram = fc->vtx_eeprom;
             memcpy(fc->rc_ram, fc->rc_eeprom, sizeof fc->rc_ram);
             memcpy(fc->pid_ram, fc->pid_eeprom, sizeof fc->pid_ram);
@@ -449,6 +471,9 @@ void mock_fc_init(mock_fc *fc) {
     fc->mah_drawn = 142;
     fc->rssi = 1012;
     fc->amperage_ca = 82; /* 0.82 A */
+
+    snprintf(fc->name_ram, sizeof fc->name_ram, "BFQUAD");
+    snprintf(fc->name_eeprom, sizeof fc->name_eeprom, "BFQUAD");
 
     fc->vtx_ram = (msp_vtx_config){
         .vtx_type = 3, /* SmartAudio */

@@ -148,7 +148,7 @@ test("mod.json satisfies schema 3 manifest validation", () => {
   assert.equal(m.schema, 3);
   assert.equal(m.id, "bfconfig");
   assert.equal(m.name, "BF Configurator");
-  assert.equal(m.version, "0.1.1");
+  assert.equal(m.version, "0.1.2");
   assert.deepEqual(m.authors, ["kalabayevaltair"]);
   assert.equal(m.links?.source, "https://github.com/kalabayevaltair/tinkerglass-mod-bfconfig");
   assert.ok(m.capabilities && m.capabilities.length >= 2);
@@ -176,16 +176,15 @@ test("E2E bfconfig binary drives VTX/Rates/PID edits and EEPROM save over PTY wi
   const dumpDir = mkdtempSync(join(TMP, "dump-"));
   try {
     // Key sequence:
-    // 1. Start on Status (connected) -> RIGHT to VTX
-    // 2. VTX: OK (edit Band R->A), RIGHT, OK (commit) -> DOWN (Channel), OK, RIGHT (5->6), OK
-    //    -> DOWN (Power), DOWN (Pit), OK (toggle Pit ON) -> DOWN (Apply), DOWN (Save EEPROM), OK
-    // 3. RIGHT to Rates -> OK (edit Roll RC Rate 100->101), RIGHT, OK
-    //    -> DOWN x9 (row 9 Throttle Limit), OK, RIGHT (Scale->Clip), OK
-    //    -> DOWN (row 10 Limit Percent), OK, DOWN (95->90), LEFT (90->89), OK
-    //    -> DOWN (row 11 Apply), DOWN (row 12 Save), OK
-    // 4. RIGHT to PID -> OK (edit Roll P 45->46), RIGHT, OK -> DOWN x9 (row 9 Apply), DOWN (row 10 Save), OK
-    // 5. RIGHT to Actions -> DOWN (Reboot FC) -> OK (open confirm modal) -> BACK (cancel modal) -> BACK (exit)
+    // 1. Start on Status (connected, row 0 = Pilot / Craft Name "BFQUAD"):
+    //    OK (open Name Editor), UP ('B'->'C'), OK (commit "CFQUAD"), DOWN (row 1 = Save Name), OK (SET_NAME + EEPROM)
+    // 2. RIGHT to VTX -> Band R->A, Channel 5->6, Pit ON, Save EEPROM
+    // 3. RIGHT to Rates -> Roll RC Rate 100->101, Throttle Limit Scale->Clip, Limit Percent 95->89, Save EEPROM
+    // 4. RIGHT to PID -> Roll P 45->46, Save EEPROM
+    // 5. RIGHT to Actions -> Reboot FC -> Confirm dialog -> BACK (cancel) -> BACK (exit)
     const keys = [
+      "OK", "UP", "OK",                                                 // Pilot Name "BFQUAD" -> "CFQUAD"
+      "DOWN", "OK",                                                     // Row 1 Save Name (EEPROM)
       "RIGHT",                                                          // VTX tab
       "OK", "RIGHT", "OK",                                              // Band R -> A
       "DOWN", "OK", "RIGHT", "OK",                                      // Channel 5 -> 6
@@ -219,11 +218,12 @@ test("E2E bfconfig binary drives VTX/Rates/PID edits and EEPROM save over PTY wi
     assert.equal(r.status, 0, `bfconfig failed:\n${r.stdout}\n${r.stderr}`);
 
     const stats = await mock.send("stats");
+    assert.match(stats, /name=CFQUAD /, `unexpected Pilot Name state: ${stats}`);
     assert.match(stats, /band=1 ch=6 pwr=3 pit=1/, `unexpected VTX state: ${stats}`);
     assert.match(stats, /r_rc=101 /, `unexpected Rates state: ${stats}`);
     assert.match(stats, /tl_type=2 tl_pct=89 /, `unexpected Throttle Limit state: ${stats}`);
     assert.match(stats, /p_r=46 /, `unexpected PID state: ${stats}`);
-    assert.match(stats, /set_vtx=1 set_rc=1 set_pid=1 eeprom=3 reboot=0 dfu=0/, `unexpected counters: ${stats}`);
+    assert.match(stats, /set_name=1 set_vtx=1 set_rc=1 set_pid=1 eeprom=4 reboot=0 dfu=0/, `unexpected counters: ${stats}`);
 
     const frames = readdirSync(dumpDir).filter((f) => f.endsWith(".ppm")).sort();
     assert.ok(frames.length >= 10, `expected dumped PPM frames, got ${frames.length}`);
@@ -238,8 +238,9 @@ test("E2E bfconfig binary refuses all writes while mock FC is ARMED", async () =
   const mock = await startMockPty(["--armed"]);
   const root = makeTestRoot();
   try {
-    // Navigate to VTX -> try Save; Rates -> edit Throttle Limit & try Save; Actions -> try Enter DFU -> exit
+    // Status -> edit Pilot Name & try Save; VTX -> try Save; Rates -> edit Throttle Limit & try Save; Actions -> try DFU
     const keys = [
+      "OK", "UP", "OK", "DOWN", "OK",               // Edit Pilot Name & Save Name (blocked!)
       "RIGHT",
       "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "OK", // VTX Save to EEPROM (blocked!)
       "RIGHT",                                      // Rates tab

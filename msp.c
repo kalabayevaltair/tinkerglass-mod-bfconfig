@@ -219,6 +219,7 @@ const char *msp_err_str(int err) {
 
 int msp_is_write_cmd(uint8_t cmd) {
     switch (cmd) {
+    case MSP_SET_NAME:
     case MSP_SET_VTX_CONFIG:
     case MSP_SET_PID:
     case MSP_SET_RC_TUNING:
@@ -552,6 +553,43 @@ int msp_encode_set_pid(const msp_pid_config *pid, uint8_t *out, size_t cap) {
     return (int)len;
 }
 
+static const char NAME_CHARSET[] =
+    " ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.abcdefghijklmnopqrstuvwxyz";
+
+char msp_name_step_char(char current, int delta) {
+    size_t n = sizeof NAME_CHARSET - 1;
+    int idx = 0;
+    const char *hit = strchr(NAME_CHARSET, current);
+    if (hit) idx = (int)(hit - NAME_CHARSET);
+    int next = (idx + delta) % (int)n;
+    if (next < 0) next += (int)n;
+    return NAME_CHARSET[next];
+}
+
+int msp_decode_name(const uint8_t *p, uint8_t len, char *out, size_t cap) {
+    if (!out || cap == 0 || (len > 0 && !p)) return MSP_ERR_ARGS;
+    size_t n = len > MSP_NAME_MAX_LEN ? MSP_NAME_MAX_LEN : (size_t)len;
+    if (n > cap - 1) n = cap - 1;
+    if (n > 0) copy_ascii_clean(out, cap, p, n);
+    else out[0] = 0;
+    /* Trim trailing whitespace from FC response for consistent editing/display. */
+    size_t end = strlen(out);
+    while (end > 0 && out[end - 1] == ' ') out[--end] = 0;
+    return MSP_OK;
+}
+
+int msp_encode_set_name(const char *name, uint8_t *out, size_t cap) {
+    if (!name || !out) return MSP_ERR_ARGS;
+    size_t len = strlen(name);
+    if (len > MSP_NAME_MAX_LEN || len > cap) return MSP_ERR_ARGS;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char)name[i];
+        if (ch < 32 || ch > 126) return MSP_ERR_ARGS;
+        out[i] = ch;
+    }
+    return (int)len;
+}
+
 /* ---- Serial transport ---------------------------------------------------- */
 
 static uint32_t g_next_session = 1;
@@ -866,6 +904,22 @@ int msp_get_fc_info(msp_conn *c, msp_fc_info *out) {
     info.valid = 1;
     *out = info;
     return MSP_OK;
+}
+
+int msp_get_name(msp_conn *c, char *out, size_t cap) {
+    if (!c || !out || cap == 0) return MSP_ERR_ARGS;
+    msp_frame rx;
+    int rc = request_raw(c, MSP_NAME, NULL, 0, &rx, c->timeout_ms);
+    if (rc != MSP_OK) return rc;
+    return msp_decode_name(rx.payload, rx.len, out, cap);
+}
+
+int msp_set_name(msp_conn *c, const char *name) {
+    if (!c || !name) return MSP_ERR_ARGS;
+    uint8_t buf[MSP_NAME_MAX_LEN];
+    int len = msp_encode_set_name(name, buf, sizeof buf);
+    if (len < 0) return len;
+    return msp_request(c, MSP_SET_NAME, buf, (uint8_t)len, NULL, c->timeout_ms);
 }
 
 int msp_get_analog(msp_conn *c, msp_analog_info *out) {

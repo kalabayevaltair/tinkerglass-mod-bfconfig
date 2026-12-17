@@ -98,6 +98,13 @@ void bf_app_mark_disconnected(bf_app *app, const char *reason, int64_t now_ms) {
     msp_conn_close(&app->msp);
     app->connected = 0;
     app->editing = 0;
+    app->name_editing = 0;
+    app->name_cursor = 0;
+    app->name_valid = 0;
+    app->name_dirty = 0;
+    app->name_live[0] = 0;
+    app->name_edit[0] = 0;
+    app->name_buf[0] = 0;
     app->confirm_kind = BF_CONFIRM_NONE;
     app->fc.valid = 0;
     app->status.valid = 0;
@@ -148,6 +155,17 @@ int bf_app_sync_all(bf_app *app, int64_t now_ms) {
 
     msp_analog_info analog;
     if (msp_get_analog(&app->msp, &analog) == MSP_OK) app->analog = analog;
+
+    char fc_name[MSP_NAME_MAX_LEN + 1];
+    if (msp_get_name(&app->msp, fc_name, sizeof fc_name) == MSP_OK) {
+        snprintf(app->name_live, sizeof app->name_live, "%s", fc_name);
+        snprintf(app->name_edit, sizeof app->name_edit, "%s", fc_name);
+        app->name_valid = 1;
+        app->name_dirty = 0;
+    } else if (!msp_conn_is_open(&app->msp)) {
+        bf_app_mark_disconnected(app, "USB FC disconnected", now_ms);
+        return 1;
+    }
 
     msp_vtx_config vtx;
     if (msp_get_vtx_config(&app->msp, &vtx) == MSP_OK) {
@@ -331,6 +349,48 @@ static uint8_t *pid_field_ptr(msp_pid_config *pid, int row, int *lo, int *hi) {
     if (col == 0) return &pid->p[axis];
     if (col == 1) return &pid->i[axis];
     return &pid->d[axis];
+}
+
+static int apply_name(bf_app *app, int save_eeprom, int64_t now_ms) {
+    if (!app->connected) { bf_app_set_notice(app, "No USB FC connected", 1, now_ms); return 1; }
+    if (!app->name_valid) { bf_app_set_notice(app, "Pilot name not available on FC", 1, now_ms); return 1; }
+    if (!save_eeprom || app->name_dirty) {
+        int rc = msp_set_name(&app->msp, app->name_edit);
+        if (rc != MSP_OK) return handle_msp_error(app, rc, now_ms);
+        char fresh[MSP_NAME_MAX_LEN + 1];
+        if (msp_get_name(&app->msp, fresh, sizeof fresh) == MSP_OK) {
+            snprintf(app->name_live, sizeof app->name_live, "%s", fresh);
+            snprintf(app->name_edit, sizeof app->name_edit, "%s", fresh);
+        } else {
+            snprintf(app->name_live, sizeof app->name_live, "%s", app->name_edit);
+        }
+        app->name_dirty = 0;
+    }
+    if (save_eeprom) {
+        int rc = msp_eeprom_write(&app->msp);
+        if (rc != MSP_OK) return handle_msp_error(app, rc, now_ms);
+        bf_app_set_notice(app, "Pilot name saved to EEPROM", 0, now_ms);
+    } else {
+        bf_app_set_notice(app, "Pilot name applied (RAM) — Save for EEPROM", 0, now_ms);
+    }
+    return 1;
+}
+
+static void name_editor_open(bf_app *app) {
+    memset(app->name_buf, ' ', MSP_NAME_MAX_LEN);
+    app->name_buf[MSP_NAME_MAX_LEN] = 0;
+    size_t len = strlen(app->name_edit);
+    if (len > MSP_NAME_MAX_LEN) len = MSP_NAME_MAX_LEN;
+    memcpy(app->name_buf, app->name_edit, len);
+    app->name_cursor = 0;
+    app->name_editing = 1;
+}
+
+static void name_editor_trimmed(const char buf[MSP_NAME_MAX_LEN + 1], char out[MSP_NAME_MAX_LEN + 1]) {
+    memcpy(out, buf, MSP_NAME_MAX_LEN);
+    out[MSP_NAME_MAX_LEN] = 0;
+    size_t end = MSP_NAME_MAX_LEN;
+    while (end > 0 && out[end - 1] == ' ') out[--end] = 0;
 }
 
 static int apply_vtx(bf_app *app, int save_eeprom, int64_t now_ms) {
@@ -517,6 +577,36 @@ int bf_ui_handle_key(bf_app *app, int key, int64_t now_ms) {
         return 1;
     }
 
+    /* Name editor modal takes exclusive input. */
+    if (app->name_editing) {
+        if (key == TG_UI_LEFT) {
+            if (app->name_cursor > 0) { app->name_cursor--; return 1; }
+            return 0;
+        }
+        if (key == TG_UI_RIGHT) {
+            if (app->name_cursor < MSP_NAME_MAX_LEN - 1) { app->name_cursor++; return 1; }
+            return 0;
+        }
+        if (key == TG_UI_UP || key == TG_UI_DOWN) {
+            int pos = clamp_int(app->name_cursor, 0, MSP_NAME_MAX_LEN - 1);
+            app->name_buf[pos] = msp_name_step_char(app->name_buf[pos], key == TG_UI_UP ? 1 : -1);
+            return 1;
+        }
+        if (key == TG_UI_OK) {
+            name_editor_trimmed(app->name_buf, app->name_edit);
+            app->name_dirty = strcmp(app->name_edit, app->name_live) != 0;
+            app->name_editing = 0;
+            if (app->name_dirty) bf_app_set_notice(app, "Pilot name edited — press Save Name", 0, now_ms);
+            return 1;
+        }
+        if (key == TG_UI_BACK) {
+            app->name_editing = 0;
+            bf_app_set_notice(app, "Name edit cancelled", 0, now_ms);
+            return 1;
+        }
+        return 0;
+    }
+
     /* Confirmation screen takes exclusive input. */
     if (app->confirm_kind != BF_CONFIRM_NONE) {
         if (key == TG_UI_LEFT) { app->confirm_focus = 0; return 1; }
@@ -593,6 +683,15 @@ int bf_ui_handle_key(bf_app *app, int key, int64_t now_ms) {
         int row = app->sel[app->tab];
         switch (app->tab) {
         case BF_TAB_STATUS:
+            if (row == BF_STATUS_ROW_NAME) {
+                if (!app->connected) { bf_app_set_notice(app, "Connect FC over USB first", 1, now_ms); return 1; }
+                if (!app->name_valid) { bf_app_set_notice(app, "Pilot name not supported by FC", 1, now_ms); return 1; }
+                name_editor_open(app);
+                return 1;
+            }
+            if (row == BF_STATUS_ROW_SAVE) {
+                return apply_name(app, 1, now_ms);
+            }
             if (app->connected) {
                 bf_app_sync_all(app, now_ms);
                 if (app->connected) bf_app_set_notice(app, "Telemetry refreshed", 0, now_ms);
@@ -862,7 +961,8 @@ static void render_tabs(tg_ui *ui, const bf_app *app, bf_ui_audit *audit) {
         if (active) tg_ui_outline(ui, r.x, r.y, r.w, r.h, 14, 2, C_ACCENT);
         else tg_ui_outline(ui, r.x, r.y, r.w, r.h, 14, 1, 0x18ffffffu);
 
-        int dirty = (i == BF_TAB_VTX && app->vtx_dirty) ||
+        int dirty = (i == BF_TAB_STATUS && app->name_dirty) ||
+                    (i == BF_TAB_VTX && app->vtx_dirty) ||
                     (i == BF_TAB_RATES && app->rc_dirty) ||
                     (i == BF_TAB_PID && app->pid_dirty);
         if (dirty) tg_ui_rect(ui, r.x + r.w - 20, r.y + (r.h - 10) / 2, 10, 10, 5,
@@ -894,20 +994,21 @@ static void render_banner(tg_ui *ui, const bf_app *app, bf_ui_audit *audit) {
         return;
     }
     tg_ui_rect(ui, bar.x, bar.y, bar.w, bar.h, 10, C_SURFACE);
+    int any_dirty = app->name_dirty || app->vtx_dirty || app->rc_dirty || app->pid_dirty;
     const char *msg = !app->connected
         ? "Plug FC into USB — auto-probing /dev/ttyACM0..3 and /dev/ttyUSB0..3 (115200 8N1)"
-        : (app->vtx_dirty || app->rc_dirty || app->pid_dirty)
+        : any_dirty
             ? "Modified values pending — Apply to RAM or Save to EEPROM"
             : "MSP v1 link ready — disarmed safety check runs before every write";
     draw_text_left(ui, audit, 0, TG_FONT_SMALL, bar.x + 16, ty, bar.w - 32, bar,
-                   msg, (app->vtx_dirty || app->rc_dirty || app->pid_dirty) ? C_AMBER : C_MUTED);
+                   msg, any_dirty ? C_AMBER : C_MUTED);
 }
 
 static void render_status_tab(tg_ui *ui, const bf_app *app, bf_ui_audit *audit) {
     int top = BF_CARD_Y + 218;
     int gap = 16;
     int hw = (IW - gap) / 2;
-    int hh = 156;
+    int hh = 148;
     int smh = tg_ui_line_height(ui, TG_FONT_SMALL);
     int sh = tg_ui_line_height(ui, TG_FONT_STRONG);
     int mh = tg_ui_line_height(ui, TG_FONT_MONO);
@@ -916,20 +1017,20 @@ static void render_status_tab(tg_ui *ui, const bf_app *app, bf_ui_audit *audit) 
     rect_t h1 = { IX, top, hw, hh };
     tg_ui_rect(ui, h1.x, h1.y, h1.w, h1.h, 16, C_TILE);
     tg_ui_outline(ui, h1.x, h1.y, h1.w, h1.h, 16, 1, app->connected ? C_CARD_EDGE : C_AMBER);
-    draw_text_left(ui, audit, 0, TG_FONT_SMALL, h1.x + 22, h1.y + 14, h1.w - 44, h1, "SERIAL PORT", C_MUTED);
-    draw_text_left(ui, audit, 0, TG_FONT_STRONG, h1.x + 22, h1.y + 54, h1.w - 44, h1,
+    draw_text_left(ui, audit, 0, TG_FONT_SMALL, h1.x + 22, h1.y + 10, h1.w - 44, h1, "SERIAL PORT", C_MUTED);
+    draw_text_left(ui, audit, 0, TG_FONT_STRONG, h1.x + 22, h1.y + 50, h1.w - 44, h1,
                    app->connected ? "Connected" : "Waiting for USB FC…",
                    app->connected ? C_OK_GREEN : C_AMBER);
     char port_detail[160];
     if (app->connected) snprintf(port_detail, sizeof port_detail, "%s · 115200 8N1", app->msp.port);
     else snprintf(port_detail, sizeof port_detail, "ttyACM0..3 / ttyUSB0..3 · 115200");
-    draw_text_left(ui, audit, 0, TG_FONT_MONO, h1.x + 22, h1.y + 108, h1.w - 44, h1, port_detail, C_MUTED);
+    draw_text_left(ui, audit, 0, TG_FONT_MONO, h1.x + 22, h1.y + 102, h1.w - 44, h1, port_detail, C_MUTED);
 
     /* Hero 2: Battery */
     rect_t h2 = { IX + hw + gap, top, hw, hh };
     tg_ui_rect(ui, h2.x, h2.y, h2.w, h2.h, 16, C_TILE);
     tg_ui_outline(ui, h2.x, h2.y, h2.w, h2.h, 16, 1, C_CARD_EDGE);
-    draw_text_left(ui, audit, 0, TG_FONT_SMALL, h2.x + 22, h2.y + 14, h2.w - 44, h2, "BATTERY (MSP_ANALOG)", C_MUTED);
+    draw_text_left(ui, audit, 0, TG_FONT_SMALL, h2.x + 22, h2.y + 10, h2.w - 44, h2, "BATTERY (MSP_ANALOG)", C_MUTED);
     char bat_val[32], bat_det[96];
     if (app->connected && app->analog.valid) {
         snprintf(bat_val, sizeof bat_val, "%u.%02u V",
@@ -945,8 +1046,8 @@ static void render_status_tab(tg_ui *ui, const bf_app *app, bf_ui_audit *audit) 
         snprintf(bat_val, sizeof bat_val, "--.-- V");
         snprintf(bat_det, sizeof bat_det, "No telemetry");
     }
-    draw_text_left(ui, audit, 0, TG_FONT_STRONG, h2.x + 22, h2.y + 54, h2.w - 44, h2, bat_val, C_TEXT);
-    draw_text_left(ui, audit, 0, TG_FONT_MONO, h2.x + 22, h2.y + 108, h2.w - 44, h2, bat_det, C_MUTED);
+    draw_text_left(ui, audit, 0, TG_FONT_STRONG, h2.x + 22, h2.y + 50, h2.w - 44, h2, bat_val, C_TEXT);
+    draw_text_left(ui, audit, 0, TG_FONT_MONO, h2.x + 22, h2.y + 102, h2.w - 44, h2, bat_det, C_MUTED);
 
     /* 5 Telemetry Info Rows */
     char fw_val[64], board_val[96], arm_val[48], flags_val[128], sys_val[96];
@@ -986,9 +1087,9 @@ static void render_status_tab(tg_ui *ui, const bf_app *app, bf_ui_audit *audit) 
         { "System & Profiles",    sys_val,   C_MUTED },
     };
 
-    int ry = top + hh + 14;
-    int rh = 62;
-    int rg = 8;
+    int ry = top + hh + 10;
+    int rh = 54;
+    int rg = 6;
     for (int i = 0; i < 5; i++) {
         rect_t r = { IX, ry + i * (rh + rg), IW, rh };
         tg_ui_rect(ui, r.x, r.y, r.w, r.h, 12, C_SURFACE);
@@ -997,13 +1098,60 @@ static void render_status_tab(tg_ui *ui, const bf_app *app, bf_ui_audit *audit) 
         draw_text_right(ui, audit, 0, TG_FONT_MONO, r.x + r.w - 20, r.y + (r.h - mh) / 2, r.w - 380, r, info_rows[i].v, info_rows[i].col);
     }
 
-    /* Bottom Refresh action row */
-    rect_t act = { IX, ry + 5 * (rh + rg) + 8, IW, 66 };
-    draw_row_shell(ui, act, 1, 0, 0);
-    draw_text_left(ui, audit, 0, TG_FONT_STRONG, act.x + 24, act.y + (act.h - sh) / 2, act.w - 180, act,
-                   app->connected ? "Refresh Telemetry & Config" : "Probe USB FC Now", C_TEXT);
-    draw_text_right(ui, audit, 0, TG_FONT_STRONG, act.x + act.w - 24, act.y + (act.h - sh) / 2, 120, act,
-                    "OK", C_ACCENT);
+    /* Row 0: Pilot / Craft Name (MSP_NAME / MSP_SET_NAME) */
+    int ny = ry + 5 * (rh + rg) + 8;
+    {
+        rect_t r = { IX, ny, IW, 66 };
+        int sel = (app->sel[BF_TAB_STATUS] == BF_STATUS_ROW_NAME);
+        draw_row_shell(ui, r, sel, 0, 0);
+        if (app->name_dirty && !sel) tg_ui_outline(ui, r.x, r.y, r.w, r.h, 14, 2, C_AMBER);
+
+        char nval[40];
+        if (!app->connected) snprintf(nval, sizeof nval, "-");
+        else if (!app->name_valid) snprintf(nval, sizeof nval, "N/A");
+        else if (app->name_edit[0]) snprintf(nval, sizeof nval, "%s", app->name_edit);
+        else snprintf(nval, sizeof nval, "(empty)");
+
+        const char *etag = app->name_dirty ? "MODIFIED" : "EDIT";
+        uint32_t ecol = app->name_dirty ? C_AMBER : (sel && app->connected) ? C_ACCENT : C_MUTED;
+        int ew = tg_ui_text_width(ui, TG_FONT_SMALL, etag) + 24;
+        rect_t ep = { r.x + r.w - 20 - ew, r.y + (r.h - 40) / 2, ew, 40 };
+        tg_ui_rect(ui, ep.x, ep.y, ep.w, ep.h, 10, C_CHIP);
+        draw_text_center(ui, audit, 0, TG_FONT_SMALL, ep, etag, ecol);
+
+        int nw = tg_ui_text_width(ui, TG_FONT_MONO, nval) + 32;
+        if (nw < 140) nw = 140;
+        if (nw > 420) nw = 420;
+        rect_t np = { ep.x - 14 - nw, r.y + (r.h - 44) / 2, nw, 44 };
+        tg_ui_rect(ui, np.x, np.y, np.w, np.h, 10, C_SURFACE);
+        tg_ui_outline(ui, np.x, np.y, np.w, np.h, 10, 1, app->name_dirty ? C_AMBER : C_CARD_EDGE);
+        uint32_t ncol = !app->connected ? C_MUTED : app->name_dirty ? C_AMBER : app->name_edit[0] ? C_TEXT : C_MUTED;
+        draw_text_center(ui, audit, 0, TG_FONT_MONO, np, nval, ncol);
+
+        draw_text_left(ui, audit, 0, sel ? TG_FONT_STRONG : TG_FONT_BODY,
+                       r.x + 24, r.y + (r.h - sh) / 2, np.x - r.x - 40, r, "Pilot / Craft Name", C_TEXT);
+    }
+
+    /* Rows 1 & 2: Side-by-side Save Name & Refresh Telemetry buttons */
+    int ay = ny + 76;
+    int bw_act = (IW - 16) / 2;
+    const struct { int idx; const char *label; const char *tag; int need_write; } sacts[2] = {
+        { BF_STATUS_ROW_SAVE,    "Save Name (EEPROM)",                          "SAVE", 1 },
+        { BF_STATUS_ROW_REFRESH, app->connected ? "Refresh Telemetry" : "Probe USB FC Now", "OK", 0 },
+    };
+    for (int j = 0; j < 2; j++) {
+        rect_t r = { IX + j * (bw_act + 16), ay, bw_act, 60 };
+        int sel = (app->sel[BF_TAB_STATUS] == sacts[j].idx);
+        draw_row_shell(ui, r, sel, 0, 0);
+        if (j == 0 && app->name_dirty && !sel) tg_ui_outline(ui, r.x, r.y, r.w, r.h, 14, 2, C_AMBER);
+        int enabled = !sacts[j].need_write || (app->connected && app->name_valid && !app->status.armed);
+        uint32_t fg = enabled ? C_TEXT : C_MUTED;
+        uint32_t tc = enabled ? (sel ? C_ACCENT : C_MUTED) : C_MUTED;
+        draw_text_left(ui, audit, 0, sel ? TG_FONT_STRONG : TG_FONT_BODY,
+                       r.x + 24, r.y + (r.h - sh) / 2, r.w - 150, r, sacts[j].label, fg);
+        draw_text_right(ui, audit, 0, TG_FONT_STRONG, r.x + r.w - 24, r.y + (r.h - sh) / 2,
+                        110, r, sacts[j].tag, tc);
+    }
 }
 
 static void render_vtx_tab(tg_ui *ui, const bf_app *app, bf_ui_audit *audit) {
@@ -1377,19 +1525,87 @@ static void render_footer(tg_ui *ui, const bf_app *app, bf_ui_audit *audit, int 
     tg_ui_rect(ui, IX, y, IW, 1, 0, C_LINE);
     rect_t bar = { IX, y + 10, IW, 42 };
     int smh = tg_ui_line_height(ui, TG_FONT_SMALL);
-    const char *hint = app->confirm_kind != BF_CONFIRM_NONE
-        ? "LEFT/RIGHT Choose   ·   OK Confirm   ·   BACK Cancel"
-        : app->editing
-            ? (app->tab == BF_TAB_VTX
-                ? "EDITING: LEFT/RIGHT Change value   ·   OK Done   ·   BACK Cancel"
-                : (app->tab == BF_TAB_RATES && app->sel[BF_TAB_RATES] == BF_RATES_ROW_THR_TYPE)
-                    ? "EDITING: LEFT/RIGHT Off / Scale / Clip   ·   OK Done   ·   BACK Cancel"
-                    : (app->tab == BF_TAB_RATES && app->sel[BF_TAB_RATES] == BF_RATES_ROW_THR_PCT)
-                        ? "EDITING: LEFT/RIGHT +/-1%   ·   UP/DOWN +/-5%   ·   OK Done   ·   BACK Cancel"
-                        : "EDITING: LEFT/RIGHT +/-1   ·   UP/DOWN +/-10   ·   OK Done   ·   BACK Cancel")
-            : "LEFT/RIGHT Tabs   ·   UP/DOWN Row   ·   OK Edit / Apply   ·   BACK Exit";
+    const char *hint = app->name_editing
+        ? "NAME EDITOR: LEFT/RIGHT Position   ·   UP/DOWN Character   ·   OK Done   ·   BACK Cancel"
+        : app->confirm_kind != BF_CONFIRM_NONE
+            ? "LEFT/RIGHT Choose   ·   OK Confirm   ·   BACK Cancel"
+            : app->editing
+                ? (app->tab == BF_TAB_VTX
+                    ? "EDITING: LEFT/RIGHT Change value   ·   OK Done   ·   BACK Cancel"
+                    : (app->tab == BF_TAB_RATES && app->sel[BF_TAB_RATES] == BF_RATES_ROW_THR_TYPE)
+                        ? "EDITING: LEFT/RIGHT Off / Scale / Clip   ·   OK Done   ·   BACK Cancel"
+                        : (app->tab == BF_TAB_RATES && app->sel[BF_TAB_RATES] == BF_RATES_ROW_THR_PCT)
+                            ? "EDITING: LEFT/RIGHT +/-1%   ·   UP/DOWN +/-5%   ·   OK Done   ·   BACK Cancel"
+                            : "EDITING: LEFT/RIGHT +/-1   ·   UP/DOWN +/-10   ·   OK Done   ·   BACK Cancel")
+                : "LEFT/RIGHT Tabs   ·   UP/DOWN Row   ·   OK Edit / Apply   ·   BACK Exit";
+    int accent = app->editing || app->name_editing || app->confirm_kind != BF_CONFIRM_NONE;
     draw_text_left(ui, audit, layer, TG_FONT_SMALL, bar.x, bar.y + (bar.h - smh) / 2, bar.w, bar,
-                   hint, (app->editing || app->confirm_kind != BF_CONFIRM_NONE) ? C_ACCENT : C_MUTED);
+                   hint, accent ? C_ACCENT : C_MUTED);
+}
+
+static void render_name_modal(tg_ui *ui, const bf_app *app, bf_ui_audit *audit) {
+    if (!app->name_editing) return;
+    tg_ui_rect(ui, BF_CARD_X, BF_CARD_Y, BF_CARD_W, BF_CARD_H, 36, C_SCRIM);
+
+    int mw = 960, mh = 420;
+    rect_t m = { BF_CARD_X + (BF_CARD_W - mw) / 2, BF_CARD_Y + (BF_CARD_H - mh) / 2, mw, mh };
+    tg_ui_rect(ui, m.x, m.y, m.w, m.h, 28, C_CARD);
+    tg_ui_outline(ui, m.x, m.y, m.w, m.h, 28, 2, C_ACCENT);
+
+    draw_text_left(ui, audit, 1, TG_FONT_STRONG, m.x + 36, m.y + 28, m.w - 72, m,
+                   "Edit Pilot / Craft Name", C_TEXT);
+    draw_text_left(ui, audit, 1, TG_FONT_SMALL, m.x + 36, m.y + 84, m.w - 72, m,
+                   "Up to 16 ASCII characters (MSP_SET_NAME) · trailing spaces trimmed on OK", C_MUTED);
+
+    /* 16 character slots */
+    int cw = 52, ch = 64, cgap = 3;
+    int total_w = MSP_NAME_MAX_LEN * cw + (MSP_NAME_MAX_LEN - 1) * cgap;
+    int sx = m.x + (m.w - total_w) / 2;
+    int cy = m.y + 152;
+    int sh = tg_ui_line_height(ui, TG_FONT_STRONG);
+
+    for (int i = 0; i < MSP_NAME_MAX_LEN; i++) {
+        rect_t cell = { sx + i * (cw + cgap), cy, cw, ch };
+        int cur = (i == app->name_cursor);
+        tg_ui_rect(ui, cell.x, cell.y, cell.w, cell.h, 10, cur ? C_ACCENT : C_TILE);
+        tg_ui_outline(ui, cell.x, cell.y, cell.w, cell.h, 10, cur ? 3 : 1, cur ? C_TEXT : C_CARD_EDGE);
+
+        char chs[2] = { app->name_buf[i] ? app->name_buf[i] : ' ', 0 };
+        if (chs[0] != ' ') {
+            int gw = tg_ui_text_width(ui, TG_FONT_STRONG, chs);
+            int gx = cell.x + (cell.w - gw) / 2;
+            int gy = cell.y + (cell.h - sh) / 2;
+            draw_text_left(ui, audit, 1, TG_FONT_STRONG, gx, gy, cell.w - 4, cell,
+                           chs, cur ? C_ACCENT_INK : C_TEXT);
+        } else if (cur) {
+            /* Subtle underscore marker for active space slot */
+            tg_ui_rect(ui, cell.x + 14, cell.y + cell.h - 14, cell.w - 28, 4, 2, C_ACCENT_INK);
+        }
+
+        if (cur) {
+            /* Drawn up/down triangles above and below the active slot */
+            int mid = cell.x + cell.w / 2;
+            for (int k = 0; k < 7; k++) {
+                tg_ui_rect(ui, mid - k, cell.y - 16 + k, 2 * k + 1, 2, 0, C_ACCENT);
+                tg_ui_rect(ui, mid - k, cell.y + cell.h + 15 - k, 2 * k + 1, 2, 0, C_ACCENT);
+            }
+        }
+    }
+
+    char preview_raw[MSP_NAME_MAX_LEN + 1];
+    name_editor_trimmed(app->name_buf, preview_raw);
+    char preview[64], pos_txt[32];
+    if (preview_raw[0]) snprintf(preview, sizeof preview, "Preview: \"%s\"", preview_raw);
+    else snprintf(preview, sizeof preview, "Preview: (empty)");
+    snprintf(pos_txt, sizeof pos_txt, "Pos %d / %d", app->name_cursor + 1, MSP_NAME_MAX_LEN);
+
+    int py = m.y + 264;
+    draw_text_left(ui, audit, 1, TG_FONT_MONO, m.x + 36, py, m.w - 260, m, preview, C_TEXT);
+    draw_text_right(ui, audit, 1, TG_FONT_MONO, m.x + m.w - 36, py, 200, m, pos_txt, C_ACCENT);
+
+    tg_ui_rect(ui, m.x + 36, m.y + 322, m.w - 72, 1, 0, C_LINE);
+    draw_text_left(ui, audit, 1, TG_FONT_SMALL, m.x + 36, m.y + 344, m.w - 72, m,
+                   "Press OK to accept locally, then Save Name on Status to write EEPROM.", C_MUTED);
 }
 
 static void render_confirm_modal(tg_ui *ui, const bf_app *app, bf_ui_audit *audit) {
@@ -1471,7 +1687,10 @@ void bf_ui_render(tg_ui *ui, const bf_app *app, bf_ui_audit *audit) {
     default: break;
     }
 
-    if (app->confirm_kind != BF_CONFIRM_NONE) {
+    if (app->name_editing) {
+        render_name_modal(ui, app, audit);
+        render_footer(ui, app, audit, 1);
+    } else if (app->confirm_kind != BF_CONFIRM_NONE) {
         render_confirm_modal(ui, app, audit);
         render_footer(ui, app, audit, 1);
     } else {

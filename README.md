@@ -1,6 +1,6 @@
 # BF Configurator (`bfconfig`)
 
-Native Betaflight MSP v1 configurator for **DJI Goggles 3** (`tinkerglass` schema-3 mod, `v0.1.1`).
+Native Betaflight MSP v1 configurator for **DJI Goggles 3** (`tinkerglass` schema-3 mod, `v0.1.2`).
 
 > **Status:** **Alpha / host-tested via mock FC + ASan/UBSan (awaiting live USB-C OTG test on Goggles 3).**
 > Always remove propellers before connecting a flight controller over USB or changing configuration.
@@ -17,13 +17,17 @@ Runs as a lightweight standalone C binary using `tg_ui` (popup card over `core.d
 |---|---|
 | ![VTX Editing](screenshots/03-vtx-editing.png) | ![Rates](screenshots/04-rates.png) |
 
-| PID | Actions & DFU Confirmation |
+| PID | Pilot / Craft Name Editor |
 |---|---|
-| ![PID](screenshots/05-pid.png) | ![Actions](screenshots/06-actions.png) |
+| ![PID](screenshots/05-pid.png) | ![Name Editor](screenshots/08-edit-name.png) |
 
-## Features (`v0.1.1`)
+| Actions | DFU Confirmation |
+|---|---|
+| ![Actions](screenshots/06-actions.png) | ![DFU Confirmation](screenshots/07-confirm-dfu.png) |
 
-- **Status:** serial port state (`Waiting for USB FC…` / `Connected`), Betaflight variant/version/API & board target (`MSP_API_VERSION`, `MSP_FC_VARIANT`, `MSP_FC_VERSION`, `MSP_BOARD_INFO`), battery voltage/current/mAh/RSSI (`MSP_ANALOG`), CPU load & active profiles, and decoded arming disable flags (`MSP_STATUS_EX` with `MSP_STATUS` fallback).
+## Features (`v0.1.2`)
+
+- **Status & Pilot / Craft Name:** serial port state (`Waiting for USB FC…` / `Connected`), Betaflight variant/version/API & board target (`MSP_API_VERSION`, `MSP_FC_VARIANT`, `MSP_FC_VERSION`, `MSP_BOARD_INFO`), battery voltage/current/mAh/RSSI (`MSP_ANALOG`), CPU load & active profiles, decoded arming disable flags (`MSP_STATUS_EX` with `MSP_STATUS` fallback), plus a 16-character **Pilot / Craft Name** editor (`MSP_NAME` / `MSP_SET_NAME`) with explicit `Save Name (EEPROM)`.
 - **VTX:** read and edit band (`A/B/E/F/R`), channel (`1–8`), power level, and Pit Mode (`MSP_VTX_CONFIG` / `MSP_SET_VTX_CONFIG`, preserving the FC's VTX table untouched) with explicit `Apply` and `Save to EEPROM` (`MSP_EEPROM_WRITE`).
 - **Rates & Throttle Limit:** Roll / Pitch / Yaw `RC Rate`, `Super Rate`, `Expo` plus **Throttle Limit** (`Off` / `Scale` / `Clip`, `1–100%` with `±1%` on `LEFT/RIGHT` and `±5%` on `UP/DOWN`) via `MSP_RC_TUNING` / `MSP_SET_RC_TUNING` (API 1.42+), preserving untouched TPA, throttle mid/expo, and rate-limit fields verbatim.
 - **PID:** Roll / Pitch / Yaw `P`, `I`, `D` (`MSP_PID` / `MSP_SET_PID`), preserving non-RPY PID slots verbatim.
@@ -33,12 +37,12 @@ Runs as a lightweight standalone C binary using `tg_ui` (popup card over `core.d
 
 ## 5-Way Joystick Controls
 
-| Input | Browse Mode | Edit Mode | Confirmation Dialog |
-|---|---|---|---|
-| `LEFT` / `RIGHT` | Switch tabs (`Status` / `VTX` / `Rates` / `PID` / `Actions`) | Adjust value (`-1` / `+1`) | Switch `Confirm` / `Cancel` |
-| `UP` / `DOWN` | Select row | Coarse adjust (`±5%` on Throttle Limit %, `±10` on Rates/PID) | — |
-| `OK` | Edit row / Toggle Pit Mode / Apply / Open dialog | Commit edit locally | Execute selected button |
-| `BACK` | Exit app | Cancel edit & restore previous value | Cancel dialog |
+| Input | Browse Mode | Edit Mode | Name Editor Modal | Confirmation Dialog |
+|---|---|---|---|---|
+| `LEFT` / `RIGHT` | Switch tabs (`Status` / `VTX` / `Rates` / `PID` / `Actions`) | Adjust value (`-1` / `+1`) | Move cursor (`1..16`) | Switch `Confirm` / `Cancel` |
+| `UP` / `DOWN` | Select row | Coarse adjust (`±5%` on Throttle Limit %, `±10` on Rates/PID) | Step character (`A–Z`, `0–9`, `-_.`, `a–z`, space) | — |
+| `OK` | Edit row / Open Name Editor / Toggle Pit Mode / Apply | Commit edit locally | Accept name locally | Execute selected button |
+| `BACK` | Exit app | Cancel edit & restore previous value | Cancel name edit | Cancel dialog |
 
 ## Installation
 

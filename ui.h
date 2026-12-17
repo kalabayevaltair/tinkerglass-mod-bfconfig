@@ -39,11 +39,16 @@ enum bf_confirm_kind {
 };
 
 /* Row counts per tab. */
-#define BF_STATUS_ROWS  1
+#define BF_STATUS_ROWS  3
 #define BF_VTX_ROWS     6
 #define BF_RATES_ROWS   13
 #define BF_PID_ROWS     11
 #define BF_ACTIONS_ROWS 3
+
+/* Row indices on the Status tab. */
+#define BF_STATUS_ROW_NAME    0
+#define BF_STATUS_ROW_SAVE    1
+#define BF_STATUS_ROW_REFRESH 2
 
 /* Special row indices on the Rates tab (0..8 are Roll/Pitch/Yaw RC Rate, Super Rate, Expo). */
 #define BF_RATES_ROW_THR_TYPE 9
@@ -59,6 +64,14 @@ typedef struct {
     msp_fc_info fc;
     msp_status_info status;
     msp_analog_info analog;
+
+    char name_live[MSP_NAME_MAX_LEN + 1];
+    char name_edit[MSP_NAME_MAX_LEN + 1];
+    int name_valid;
+    int name_dirty;
+    int name_editing;
+    int name_cursor;
+    char name_buf[MSP_NAME_MAX_LEN + 1]; /* fixed 16-slot scratch buffer while modal is open */
 
     msp_vtx_config vtx_live;
     msp_vtx_config vtx_edit;

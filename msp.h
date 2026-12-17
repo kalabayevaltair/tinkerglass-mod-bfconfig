@@ -27,6 +27,8 @@ enum msp_cmd {
     MSP_FC_VARIANT     = 2,
     MSP_FC_VERSION     = 3,
     MSP_BOARD_INFO     = 4,
+    MSP_NAME           = 10,
+    MSP_SET_NAME       = 11,
     MSP_REBOOT         = 68,
     MSP_VTX_CONFIG     = 88,
     MSP_SET_VTX_CONFIG = 89,
@@ -39,6 +41,8 @@ enum msp_cmd {
     MSP_SET_RC_TUNING  = 204,
     MSP_EEPROM_WRITE   = 250,
 };
+
+#define MSP_NAME_MAX_LEN 16
 
 enum msp_reboot_mode {
     MSP_REBOOT_FIRMWARE       = 0,
@@ -221,6 +225,9 @@ int msp_decode_rc_tuning(const uint8_t *p, uint8_t len, msp_rc_tuning *out);
 int msp_encode_set_rc_tuning(const msp_rc_tuning *rc, uint8_t *out, size_t cap);
 int msp_decode_pid(const uint8_t *p, uint8_t len, msp_pid_config *out);
 int msp_encode_set_pid(const msp_pid_config *pid, uint8_t *out, size_t cap);
+int msp_decode_name(const uint8_t *p, uint8_t len, char *out, size_t cap);
+int msp_encode_set_name(const char *name, uint8_t *out, size_t cap);
+char msp_name_step_char(char current, int delta);
 
 /* Canonical VTX metadata, rates type names, and arming disable flag names. */
 char msp_vtx_band_letter(uint8_t band);
@@ -248,6 +255,8 @@ int msp_request(msp_conn *c, uint8_t cmd, const uint8_t *tx, uint8_t tx_len,
 
 /* Typed Betaflight RPCs. */
 int msp_get_fc_info(msp_conn *c, msp_fc_info *out);
+int msp_get_name(msp_conn *c, char *out, size_t cap);
+int msp_set_name(msp_conn *c, const char *name);
 int msp_get_status(msp_conn *c, msp_status_info *out);
 int msp_get_analog(msp_conn *c, msp_analog_info *out);
 int msp_get_vtx_config(msp_conn *c, msp_vtx_config *out);

@@ -125,6 +125,20 @@ static void test_msp_parser_valid_and_bounds(void) {
     CHECK(msp_encode_set_rc_tuning(&rc, enc_rc, sizeof enc_rc) == 24);
     CHECK(enc_rc[14] == MSP_THR_LIMIT_SCALE && enc_rc[15] == 80);
 
+    /* MSP_NAME / MSP_SET_NAME codec bounds */
+    char nbuf[MSP_NAME_MAX_LEN + 1];
+    uint8_t enc_name[MSP_NAME_MAX_LEN];
+    CHECK(msp_decode_name(NULL, 0, nbuf, sizeof nbuf) == MSP_OK && nbuf[0] == 0);
+    const uint8_t padded[] = "ALTAIR   ";
+    CHECK(msp_decode_name(padded, 9, nbuf, sizeof nbuf) == MSP_OK && strcmp(nbuf, "ALTAIR") == 0);
+    const uint8_t over16[] = "ABCDEFGHIJKLMNOPQRST";
+    CHECK(msp_decode_name(over16, 20, nbuf, sizeof nbuf) == MSP_OK && strcmp(nbuf, "ABCDEFGHIJKLMNOP") == 0);
+    CHECK(msp_encode_set_name("ALTAIR", enc_name, sizeof enc_name) == 6);
+    CHECK(msp_encode_set_name("", enc_name, sizeof enc_name) == 0);
+    CHECK(msp_encode_set_name("0123456789ABCDEFG", enc_name, sizeof enc_name) == MSP_ERR_ARGS); /* 17 chars */
+    CHECK(msp_encode_set_name("BAD\nNAME", enc_name, sizeof enc_name) == MSP_ERR_ARGS);
+    CHECK(msp_name_step_char(' ', 1) == 'A' && msp_name_step_char('A', -1) == ' ');
+
     printf("  [ok] msp parser valid & bounds\n");
 }
 
@@ -237,6 +251,7 @@ static void test_armed_barrier_blocks_all_writes(void) {
     CHECK(msp_get_pid(&conn, &pid) == MSP_OK);
 
     /* Every single write/reboot/DFU command MUST be blocked with MSP_ERR_ARMED */
+    CHECK(msp_set_name(&conn, "BLOCKED") == MSP_ERR_ARMED);
     vtx.band = 1; vtx.channel = 2;
     CHECK(msp_set_vtx_config(&conn, &vtx) == MSP_ERR_ARMED);
     rct.rc_rate[0] = 150;
@@ -259,6 +274,7 @@ static void test_armed_barrier_blocks_all_writes(void) {
     /* Verify ZERO mutating packets ever hit the wire! */
     pthread_mutex_lock(&fc.mu);
     CHECK(fc.total_write_cmds == 0);
+    CHECK(fc.set_name_count == 0);
     CHECK(fc.set_vtx_count == 0);
     CHECK(fc.set_rc_tuning_count == 0);
     CHECK(fc.set_pid_count == 0);
@@ -293,6 +309,13 @@ static void test_read_modify_set_eeprom_cycle_pty(void) {
     CHECK(info.api_major == 1 && info.api_minor == 46);
     CHECK(strcmp(info.board_id, "S405") == 0);
     CHECK(strcmp(info.target_name, "SPEEDYBEEF405V4") == 0);
+
+    /* Pilot / Craft Name: read -> modify -> SET_NAME -> EEPROM_WRITE */
+    char pilot_name[MSP_NAME_MAX_LEN + 1];
+    CHECK(msp_get_name(&conn, pilot_name, sizeof pilot_name) == MSP_OK);
+    CHECK(strcmp(pilot_name, "BFQUAD") == 0);
+    CHECK(msp_set_name(&conn, "ALTAIR") == MSP_OK);
+    CHECK(msp_eeprom_write(&conn) == MSP_OK);
 
     /* VTX: read -> modify -> SET -> EEPROM_WRITE */
     msp_vtx_config vtx;
@@ -334,10 +357,14 @@ static void test_read_modify_set_eeprom_cycle_pty(void) {
     CHECK(msp_set_pid(&conn, &pid) == MSP_OK);
     CHECK(msp_eeprom_write(&conn) == MSP_OK);
 
-    /* Modify VTX in RAM WITHOUT EEPROM_WRITE, then reboot: EEPROM values MUST survive, unsaved RAM change MUST revert! */
+    /* Modify Name & VTX in RAM WITHOUT EEPROM_WRITE, then reboot: EEPROM values MUST survive, unsaved RAM changes MUST revert! */
+    CHECK(msp_set_name(&conn, "UNSAVED") == MSP_OK);
     vtx.band = 1; vtx.channel = 8;
     CHECK(msp_set_vtx_config(&conn, &vtx) == MSP_OK);
     CHECK(msp_reboot(&conn, MSP_REBOOT_FIRMWARE) == MSP_OK);
+
+    CHECK(msp_get_name(&conn, pilot_name, sizeof pilot_name) == MSP_OK);
+    CHECK(strcmp(pilot_name, "ALTAIR") == 0);
 
     msp_vtx_config vtx_after;
     CHECK(msp_get_vtx_config(&conn, &vtx_after) == MSP_OK);
@@ -429,6 +456,27 @@ static void test_ui_joystick_flows_and_safety(void) {
     bf_app_init(&app);
     CHECK(bf_app_try_connect(&app, 1000) == 1);
     CHECK(app.tab == BF_TAB_STATUS);
+    CHECK(app.name_valid == 1 && strcmp(app.name_live, "BFQUAD") == 0);
+
+    /* Edit Pilot Name on Status tab: open modal (OK), change 'B' -> 'C', cancel (BACK) -> unchanged */
+    bf_ui_handle_key(&app, TG_UI_OK, 1001);
+    CHECK(app.name_editing == 1 && app.name_cursor == 0);
+    bf_ui_handle_key(&app, TG_UI_UP, 1002); /* 'B' -> 'C' */
+    CHECK(app.name_buf[0] == 'C');
+    bf_ui_handle_key(&app, TG_UI_BACK, 1003);
+    CHECK(app.name_editing == 0 && strcmp(app.name_edit, "BFQUAD") == 0 && app.name_dirty == 0);
+
+    /* Open modal again, change 'B' -> 'C', move cursor to slot 6 -> '7', commit (OK), Save Name (row 1) */
+    bf_ui_handle_key(&app, TG_UI_OK, 1004);
+    bf_ui_handle_key(&app, TG_UI_UP, 1005);    /* 'B' -> 'C' */
+    for (int i = 0; i < 6; i++) bf_ui_handle_key(&app, TG_UI_RIGHT, 1006);
+    CHECK(app.name_cursor == 6);
+    bf_ui_handle_key(&app, TG_UI_UP, 1007);    /* ' ' -> 'A' */
+    bf_ui_handle_key(&app, TG_UI_OK, 1008);    /* commit -> "CFQUADA" */
+    CHECK(app.name_editing == 0 && strcmp(app.name_edit, "CFQUADA") == 0 && app.name_dirty == 1);
+    bf_ui_handle_key(&app, TG_UI_DOWN, 1009);  /* row 1 = Save Name (EEPROM) */
+    bf_ui_handle_key(&app, TG_UI_OK, 1010);
+    CHECK(app.name_dirty == 0 && strcmp(app.name_live, "CFQUADA") == 0);
 
     /* Switch to VTX tab (RIGHT), edit Band, cancel with BACK -> must revert */
     bf_ui_handle_key(&app, TG_UI_RIGHT, 1010);
@@ -539,7 +587,8 @@ static void test_ui_joystick_flows_and_safety(void) {
     CHECK(app.connected == 0); /* disconnected for DFU */
 
     pthread_mutex_lock(&fc.mu);
-    CHECK(fc.set_vtx_count == 1 && fc.set_rc_tuning_count == 1 && fc.eeprom_write_count == 2 && fc.dfu_count == 1);
+    CHECK(fc.set_name_count == 1 && fc.set_vtx_count == 1 && fc.set_rc_tuning_count == 1 &&
+          fc.eeprom_write_count == 3 && fc.dfu_count == 1);
     pthread_mutex_unlock(&fc.mu);
 
     /* BACK on main screen sets quit = 1 */
@@ -674,7 +723,20 @@ static void test_ui_layout_no_text_overlap(void) {
     assert_audit_clean("editing PID", &audit, 0);
     app.editing = 0;
 
-    /* E. All 3 confirmation modals */
+    /* E. Name Editor modal (including worst-case 16 wide 'W' characters!) & all 3 confirmation modals */
+    app.tab = BF_TAB_STATUS;
+    app.name_editing = 1;
+    memset(app.name_buf, 'W', MSP_NAME_MAX_LEN);
+    app.name_buf[MSP_NAME_MAX_LEN] = 0;
+    app.name_cursor = 5;
+    bf_ui_render(ui, &app, &audit);
+    assert_audit_clean("name editor modal 16xW", &audit, 0);
+    memset(app.name_buf, ' ', MSP_NAME_MAX_LEN);
+    app.name_cursor = 0;
+    bf_ui_render(ui, &app, &audit);
+    assert_audit_clean("name editor modal empty", &audit, 0);
+    app.name_editing = 0;
+
     app.tab = BF_TAB_ACTIONS;
     for (int k = BF_CONFIRM_EEPROM; k <= BF_CONFIRM_DFU; k++) {
         app.confirm_kind = k;
