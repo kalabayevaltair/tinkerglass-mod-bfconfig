@@ -214,6 +214,7 @@ static void handle_frame(mock_fc *fc, int fd, const msp_frame *req, int *drop_af
         break;
 
     case MSP_ANALOG:
+        fc->get_analog_count++;
         out[0] = (uint8_t)(fc->vbat_cv / 10u);
         write_u16(out + 1, fc->mah_drawn);
         write_u16(out + 3, fc->rssi);

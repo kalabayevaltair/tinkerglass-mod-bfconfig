@@ -746,10 +746,15 @@ static void test_ui_joystick_flows_and_safety(void) {
     CHECK(fc.reboot_count == 0);
     pthread_mutex_unlock(&fc.mu);
 
-    /* Arm the FC -> UI blocks Actions confirmation AND blocks Profile switching! */
+    /* Arm the FC -> auto-refresh is paused on Actions tab, so switch to Status to observe live
+     * ARMED update, then return to Actions and verify UI blocks confirmation AND Profile switch! */
     mock_fc_set_armed(&fc, 1);
+    CHECK(bf_app_auto_refresh_active(&app) == 0);
+    app.tab = BF_TAB_STATUS;
+    app.last_poll_ms = 0;
     bf_app_poll(&app, 3000);
     CHECK(app.status.armed == 1);
+    app.tab = BF_TAB_ACTIONS;
     bf_ui_handle_key(&app, TG_UI_OK, 3010);
     CHECK(app.confirm_kind == BF_CONFIRM_NONE);
     CHECK(app.notice_failed == 1 && strstr(app.notice, "ARMED") != NULL);
@@ -758,12 +763,14 @@ static void test_ui_joystick_flows_and_safety(void) {
     app.sel[BF_TAB_PID] = BF_PID_ROW_PROFILE;
     bf_ui_handle_key(&app, TG_UI_OK, 3020);
     CHECK(app.editing == 0 && app.notice_failed == 1 && strstr(app.notice, "ARMED") != NULL);
-    app.tab = BF_TAB_ACTIONS;
 
-    /* Disarm and confirm Enter DFU (row 3 -> OK -> LEFT to Confirm -> OK) */
+    /* Disarm, observe live status on Status tab, and confirm Enter DFU on Actions */
     mock_fc_set_armed(&fc, 0);
+    app.tab = BF_TAB_STATUS;
+    app.last_poll_ms = 0;
     bf_app_poll(&app, 5000);
     CHECK(app.status.armed == 0);
+    app.tab = BF_TAB_ACTIONS;
     bf_ui_handle_key(&app, TG_UI_DOWN, 5010); /* row 3 = Enter DFU */
     bf_ui_handle_key(&app, TG_UI_OK, 5020);
     CHECK(app.confirm_kind == BF_CONFIRM_DFU && app.confirm_focus == 1);
@@ -786,6 +793,145 @@ static void test_ui_joystick_flows_and_safety(void) {
     mock_fc_stop(&fc);
     unsetenv("BFCONFIG_PORT");
     printf("  [ok] 5-way joystick UI state machine & confirmation dialogs\n");
+}
+
+/* ---- 5b. Status live auto-refresh timing, pause conditions, toggle & disconnect ---- */
+
+static void test_status_auto_refresh_policy_and_disconnect(void) {
+    mock_fc fc;
+    mock_fc_init(&fc);
+    CHECK(mock_fc_start_pty(&fc) == 0);
+    setenv("BFCONFIG_PORT", fc.pty_path, 1);
+
+    bf_app app;
+    bf_app_init(&app);
+    CHECK(app.auto_refresh == 1);
+    CHECK(app.tab == BF_TAB_STATUS);
+
+    CHECK(bf_app_try_connect(&app, 1000) == 1);
+    CHECK(app.connected == 1);
+    CHECK(bf_app_auto_refresh_active(&app) == 1);
+
+    int st0, an0;
+    pthread_mutex_lock(&fc.mu);
+    st0 = fc.get_status_count;
+    an0 = fc.get_analog_count;
+    pthread_mutex_unlock(&fc.mu);
+
+    /* 1. Interval gate: no poll before BF_POLL_INTERVAL_MS (600 ms = ~1.67 Hz) */
+    mock_fc_set_vbat(&fc, 1590);
+    CHECK(bf_app_poll(&app, 1000 + BF_POLL_INTERVAL_MS - 1) == 0);
+    pthread_mutex_lock(&fc.mu);
+    CHECK(fc.get_status_count == st0 && fc.get_analog_count == an0);
+    pthread_mutex_unlock(&fc.mu);
+
+    /* At BF_POLL_INTERVAL_MS, polls status + analog and updates UI */
+    CHECK(bf_app_poll(&app, 1000 + BF_POLL_INTERVAL_MS) == 1);
+    CHECK(app.analog.vbat_cv == 1590);
+    pthread_mutex_lock(&fc.mu);
+    CHECK(fc.get_status_count == st0 + 1 && fc.get_analog_count == an0 + 1);
+    st0 = fc.get_status_count;
+    an0 = fc.get_analog_count;
+    pthread_mutex_unlock(&fc.mu);
+
+    /* 2. Paused on all non-Status tabs (VTX, Rates, PID, Battery, Actions) */
+    app.notice[0] = 0;
+    app.notice_until_ms = 0;
+    mock_fc_set_vbat(&fc, 1520);
+    for (int t = BF_TAB_VTX; t < BF_TAB_COUNT; t++) {
+        app.tab = t;
+        CHECK(bf_app_auto_refresh_active(&app) == 0);
+        CHECK(bf_app_poll(&app, 5000 + t * 1000) == 0);
+    }
+    pthread_mutex_lock(&fc.mu);
+    CHECK(fc.get_status_count == st0 && fc.get_analog_count == an0);
+    pthread_mutex_unlock(&fc.mu);
+    CHECK(app.analog.vbat_cv == 1590);
+
+    /* Switching back to Status via LEFT resets last_poll_ms and resumes promptly */
+    app.tab = BF_TAB_VTX;
+    CHECK(bf_ui_handle_key(&app, TG_UI_LEFT, 12000) == 1);
+    CHECK(app.tab == BF_TAB_STATUS && bf_app_auto_refresh_active(&app) == 1);
+    CHECK(bf_app_poll(&app, 12010) == 1);
+    CHECK(app.analog.vbat_cv == 1520);
+    pthread_mutex_lock(&fc.mu);
+    CHECK(fc.get_status_count == st0 + 1 && fc.get_analog_count == an0 + 1);
+    st0 = fc.get_status_count;
+    an0 = fc.get_analog_count;
+    pthread_mutex_unlock(&fc.mu);
+
+    /* 3. Paused when popup_hidden, msp_write_busy, name_editing, or confirm dialog active */
+    mock_fc_set_vbat(&fc, 1480);
+    app.popup_hidden = 1;
+    CHECK(bf_app_auto_refresh_active(&app) == 0);
+    CHECK(bf_app_poll(&app, 14000) == 0);
+    app.popup_hidden = 0;
+
+    app.msp_write_busy = 1;
+    CHECK(bf_app_auto_refresh_active(&app) == 0);
+    CHECK(bf_app_poll(&app, 15000) == 0);
+    app.msp_write_busy = 0;
+
+    app.name_editing = 1;
+    CHECK(bf_app_auto_refresh_active(&app) == 0);
+    CHECK(bf_app_poll(&app, 16000) == 0);
+    app.name_editing = 0;
+
+    app.confirm_kind = BF_CONFIRM_EEPROM;
+    CHECK(bf_app_auto_refresh_active(&app) == 0);
+    CHECK(bf_app_poll(&app, 17000) == 0);
+    app.confirm_kind = BF_CONFIRM_NONE;
+
+    pthread_mutex_lock(&fc.mu);
+    CHECK(fc.get_status_count == st0 && fc.get_analog_count == an0);
+    pthread_mutex_unlock(&fc.mu);
+
+    /* 4. Auto-refresh toggle: turn Off -> paused; manual Refresh still works; persists across reconnect */
+    app.sel[BF_TAB_STATUS] = BF_STATUS_ROW_AUTO_REFRESH;
+    CHECK(bf_ui_handle_key(&app, TG_UI_OK, 18000) == 1);
+    CHECK(app.auto_refresh == 0);
+    CHECK(bf_app_auto_refresh_active(&app) == 0);
+    app.notice[0] = 0;
+    app.notice_until_ms = 0;
+    CHECK(bf_app_poll(&app, 20000) == 0);
+    pthread_mutex_lock(&fc.mu);
+    CHECK(fc.get_status_count == st0 && fc.get_analog_count == an0);
+    pthread_mutex_unlock(&fc.mu);
+
+    /* Manual Refresh button still works when Auto-refresh is Off */
+    app.sel[BF_TAB_STATUS] = BF_STATUS_ROW_REFRESH;
+    CHECK(bf_ui_handle_key(&app, TG_UI_OK, 20100) == 1);
+    CHECK(app.analog.vbat_cv == 1480);
+
+    /* USB disconnect keeps auto_refresh == 0 (session setting preserved) */
+    mock_fc_simulate_disconnect(&fc);
+    app.sel[BF_TAB_STATUS] = BF_STATUS_ROW_REFRESH;
+    CHECK(bf_ui_handle_key(&app, TG_UI_OK, 20200) == 1);
+    CHECK(app.connected == 0);
+    CHECK(app.auto_refresh == 0);
+
+    /* Reconnect also preserves auto_refresh == 0 */
+    CHECK(mock_fc_reconnect_pty(&fc) == 0);
+    setenv("BFCONFIG_PORT", fc.pty_path, 1);
+    CHECK(bf_app_poll(&app, 21000) == 1);
+    CHECK(app.connected == 1);
+    CHECK(app.auto_refresh == 0);
+
+    /* Turn Auto-refresh back On -> resumes polling, then live disconnect transitions cleanly to Waiting */
+    app.sel[BF_TAB_STATUS] = BF_STATUS_ROW_AUTO_REFRESH;
+    CHECK(bf_ui_handle_key(&app, TG_UI_OK, 21100) == 1);
+    CHECK(app.auto_refresh == 1 && bf_app_auto_refresh_active(&app) == 1);
+
+    mock_fc_simulate_disconnect(&fc);
+    CHECK(bf_app_poll(&app, 21200) == 1);
+    CHECK(app.connected == 0);
+    CHECK(app.auto_refresh == 1);
+    CHECK(strstr(app.notice, "disconnected") != NULL);
+
+    bf_app_shutdown(&app);
+    mock_fc_stop(&fc);
+    unsetenv("BFCONFIG_PORT");
+    printf("  [ok] status auto-refresh timing, pause rules, toggle persistence & disconnect\n");
 }
 
 /* ---- 6. Real tg_ui font-metric zero-overlap & clipping audit ------------- */
@@ -968,8 +1114,16 @@ static void test_ui_layout_no_text_overlap(void) {
     }
     app.confirm_kind = BF_CONFIRM_NONE;
 
-    /* F. Stress test: very long target name & many arming disable flags (no overlap even when truncated) */
+    /* F. Stress test: very long target name, Auto-refresh OFF/selected & many arming disable flags */
     app.tab = BF_TAB_STATUS;
+    app.auto_refresh = 0;
+    app.sel[BF_TAB_STATUS] = BF_STATUS_ROW_AUTO_REFRESH;
+    bf_ui_render(ui, &app, &audit);
+    assert_audit_clean("status auto-refresh off selected", &audit, 0);
+    app.auto_refresh = 1;
+    app.sel[BF_TAB_STATUS] = BF_STATUS_ROW_REFRESH;
+    bf_ui_render(ui, &app, &audit);
+    assert_audit_clean("status refresh selected", &audit, 0);
     snprintf(app.fc.target_name, sizeof app.fc.target_name, "SUPER_LONG_CUSTOM_FLIGHT_CONTROLLER_H743_REV9");
     app.status.arming_disable_flags = 0x03ffffffu;
     bf_ui_render(ui, &app, &audit);
@@ -989,6 +1143,7 @@ int main(void) {
     test_read_modify_set_eeprom_cycle_pty();
     test_disconnect_and_reconnect_pty();
     test_ui_joystick_flows_and_safety();
+    test_status_auto_refresh_policy_and_disconnect();
     test_ui_layout_no_text_overlap();
     printf("ALL PASSED\n");
     return 0;

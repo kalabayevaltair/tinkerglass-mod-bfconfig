@@ -18,7 +18,8 @@
 #define BF_CARD_H 940
 
 #define BF_MAX_CONSEC_TIMEOUTS 3
-#define BF_POLL_INTERVAL_MS    750
+#define BF_POLL_INTERVAL_MS    600
+#define BF_TELEM_TIMEOUT_MS    150
 #define BF_RECONNECT_MS        500
 #define BF_NOTICE_TTL_MS       3500
 
@@ -41,7 +42,7 @@ enum bf_confirm_kind {
 };
 
 /* Row counts per tab. */
-#define BF_STATUS_ROWS  3
+#define BF_STATUS_ROWS  4
 #define BF_VTX_ROWS     6
 #define BF_RATES_ROWS   14
 #define BF_PID_ROWS     12
@@ -49,9 +50,10 @@ enum bf_confirm_kind {
 #define BF_ACTIONS_ROWS 4
 
 /* Row indices on the Status tab. */
-#define BF_STATUS_ROW_NAME    0
-#define BF_STATUS_ROW_SAVE    1
-#define BF_STATUS_ROW_REFRESH 2
+#define BF_STATUS_ROW_NAME         0
+#define BF_STATUS_ROW_SAVE         1
+#define BF_STATUS_ROW_AUTO_REFRESH 2
+#define BF_STATUS_ROW_REFRESH      3
 
 /* Row indices on the Rates tab (1..9 are Roll/Pitch/Yaw RC Rate, Super Rate, Expo). */
 #define BF_RATES_ROW_PROFILE  0
@@ -127,6 +129,10 @@ typedef struct {
     uint32_t notice_session;
     int64_t notice_until_ms;
 
+    int auto_refresh;   /* 1 = On (default); persists for the session across reconnects */
+    int popup_hidden;   /* 1 = popup hidden / not presented -> auto-refresh paused */
+    int msp_write_busy; /* 1 = MSP write in progress -> auto-refresh paused */
+
     int64_t last_poll_ms;
     int64_t last_reconnect_ms;
     int quit;
@@ -156,6 +162,7 @@ void bf_app_set_notice(bf_app *app, const char *msg, int failed, int64_t now_ms)
 void bf_app_mark_disconnected(bf_app *app, const char *reason, int64_t now_ms);
 
 /* Connection and telemetry sync. Returns 1 if UI state changed, 0 otherwise. */
+int bf_app_auto_refresh_active(const bf_app *app);
 int bf_app_try_connect(bf_app *app, int64_t now_ms);
 int bf_app_sync_all(bf_app *app, int64_t now_ms);
 int bf_app_run_pending(bf_app *app, int64_t now_ms);

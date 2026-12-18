@@ -76,6 +76,7 @@ typedef struct {
 
     /* Received command counters */
     int get_status_count;
+    int get_analog_count;
     int set_name_count;
     int set_bat_count;
     int set_vtx_count;

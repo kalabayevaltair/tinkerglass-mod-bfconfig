@@ -78,12 +78,24 @@ void bf_app_init(bf_app *app) {
     memset(app, 0, sizeof *app);
     msp_conn_init(&app->msp);
     app->tab = BF_TAB_STATUS;
+    app->auto_refresh = 1; /* On by default; persists for the session */
 }
 
 void bf_app_shutdown(bf_app *app) {
     if (!app) return;
     msp_conn_close(&app->msp);
     app->connected = 0;
+    app->msp_write_busy = 0;
+}
+
+int bf_app_auto_refresh_active(const bf_app *app) {
+    if (!app || !app->connected || !msp_conn_is_open(&app->msp)) return 0;
+    if (!app->auto_refresh) return 0;
+    if (app->tab != BF_TAB_STATUS) return 0;
+    if (app->popup_hidden) return 0;
+    if (app->msp_write_busy || app->acc_calib_pending) return 0;
+    if (app->name_editing || app->editing || app->confirm_kind != BF_CONFIRM_NONE) return 0;
+    return 1;
 }
 
 void bf_app_set_notice(bf_app *app, const char *msg, int failed, int64_t now_ms) {
@@ -108,6 +120,7 @@ void bf_app_mark_disconnected(bf_app *app, const char *reason, int64_t now_ms) {
     app->name_buf[0] = 0;
     app->confirm_kind = BF_CONFIRM_NONE;
     app->acc_calib_pending = 0;
+    app->msp_write_busy = 0;
     app->profile_edit_idx = 0;
     app->fc.valid = 0;
     app->status.valid = 0;
@@ -263,16 +276,22 @@ int bf_app_run_pending(bf_app *app, int64_t now_ms) {
         bf_app_set_notice(app, "No USB FC connected", 1, now_ms);
         return 1;
     }
+    app->msp_write_busy = 1;
     int rc = msp_acc_calibration(&app->msp);
-    if (rc != MSP_OK) return handle_msp_error(app, rc, now_ms);
+    if (rc != MSP_OK) {
+        app->msp_write_busy = 0;
+        return handle_msp_error(app, rc, now_ms);
+    }
 
     msp_status_info st;
     if (msp_get_status(&app->msp, &st) == MSP_OK) {
         app->status = st;
     } else if (!msp_conn_is_open(&app->msp)) {
+        app->msp_write_busy = 0;
         bf_app_mark_disconnected(app, "USB FC disconnected", now_ms);
         return 1;
     }
+    app->msp_write_busy = 0;
     bf_app_set_notice(app, "Accelerometer calibration: Done", 0, now_ms);
     return 1;
 }
@@ -293,20 +312,37 @@ int bf_app_poll(bf_app *app, int64_t now_ms) {
     }
 
     if (!app->connected) {
-        if (app->last_reconnect_ms == 0 || now_ms - app->last_reconnect_ms >= BF_RECONNECT_MS) {
+        if (!app->popup_hidden &&
+            (app->last_reconnect_ms == 0 || now_ms - app->last_reconnect_ms >= BF_RECONNECT_MS)) {
             if (bf_app_try_connect(app, now_ms)) changed = 1;
         }
         return changed;
     }
 
-    if (now_ms - app->last_poll_ms < BF_POLL_INTERVAL_MS) return changed;
+    /* Zero-traffic disconnect check works on every tab even when auto-refresh is paused. */
+    if (!app->msp_write_busy && !msp_conn_check_alive(&app->msp)) {
+        bf_app_mark_disconnected(app, "USB FC disconnected", now_ms);
+        return 1;
+    }
+
+    /* Live telemetry auto-refresh runs only on Status tab when enabled, visible, and idle. */
+    if (!bf_app_auto_refresh_active(app)) return changed;
+    if (app->last_poll_ms != 0 && now_ms - app->last_poll_ms < BF_POLL_INTERVAL_MS) return changed;
     app->last_poll_ms = now_ms;
+
+    int saved_tmo = app->msp.timeout_ms;
+    app->msp.timeout_ms = BF_TELEM_TIMEOUT_MS;
 
     msp_status_info st;
     int rc = msp_get_status(&app->msp, &st);
     if (rc != MSP_OK) {
-        handle_msp_error(app, rc, now_ms);
-        return 1;
+        app->msp.timeout_ms = saved_tmo;
+        if (rc == MSP_ERR_DISCONNECTED || !msp_conn_is_open(&app->msp) ||
+            app->msp.consec_timeouts >= BF_MAX_CONSEC_TIMEOUTS) {
+            bf_app_mark_disconnected(app, "USB FC disconnected", now_ms);
+            return 1;
+        }
+        return changed;
     }
     if (memcmp(&st, &app->status, sizeof st) != 0) {
         app->status = st;
@@ -315,6 +351,7 @@ int bf_app_poll(bf_app *app, int64_t now_ms) {
 
     msp_analog_info an;
     rc = msp_get_analog(&app->msp, &an);
+    app->msp.timeout_ms = saved_tmo;
     if (rc == MSP_OK) {
         if (memcmp(&an, &app->analog, sizeof an) != 0) {
             app->analog = an;
@@ -400,7 +437,7 @@ static uint8_t *pid_field_ptr(msp_pid_config *pid, int row, int *lo, int *hi) {
     return &pid->d[axis];
 }
 
-static int apply_name(bf_app *app, int save_eeprom, int64_t now_ms) {
+static int apply_name_impl(bf_app *app, int save_eeprom, int64_t now_ms) {
     if (!app->connected) { bf_app_set_notice(app, "No USB FC connected", 1, now_ms); return 1; }
     if (!app->name_valid) { bf_app_set_notice(app, "Pilot name not available on FC", 1, now_ms); return 1; }
     if (!save_eeprom || app->name_dirty) {
@@ -425,6 +462,13 @@ static int apply_name(bf_app *app, int save_eeprom, int64_t now_ms) {
     return 1;
 }
 
+static int apply_name(bf_app *app, int save_eeprom, int64_t now_ms) {
+    app->msp_write_busy = 1;
+    int r = apply_name_impl(app, save_eeprom, now_ms);
+    app->msp_write_busy = 0;
+    return r;
+}
+
 static void name_editor_open(bf_app *app) {
     memset(app->name_buf, ' ', MSP_NAME_MAX_LEN);
     app->name_buf[MSP_NAME_MAX_LEN] = 0;
@@ -442,7 +486,7 @@ static void name_editor_trimmed(const char buf[MSP_NAME_MAX_LEN + 1], char out[M
     while (end > 0 && out[end - 1] == ' ') out[--end] = 0;
 }
 
-static int apply_vtx(bf_app *app, int save_eeprom, int64_t now_ms) {
+static int apply_vtx_impl(bf_app *app, int save_eeprom, int64_t now_ms) {
     if (!app->connected) { bf_app_set_notice(app, "No USB FC connected", 1, now_ms); return 1; }
     if (!app->vtx_edit.valid) { bf_app_set_notice(app, "VTX not available on FC", 1, now_ms); return 1; }
     if (!save_eeprom || app->vtx_dirty) {
@@ -467,7 +511,14 @@ static int apply_vtx(bf_app *app, int save_eeprom, int64_t now_ms) {
     return 1;
 }
 
-static int apply_rates(bf_app *app, int save_eeprom, int64_t now_ms) {
+static int apply_vtx(bf_app *app, int save_eeprom, int64_t now_ms) {
+    app->msp_write_busy = 1;
+    int r = apply_vtx_impl(app, save_eeprom, now_ms);
+    app->msp_write_busy = 0;
+    return r;
+}
+
+static int apply_rates_impl(bf_app *app, int save_eeprom, int64_t now_ms) {
     if (!app->connected) { bf_app_set_notice(app, "No USB FC connected", 1, now_ms); return 1; }
     if (!app->rc_edit.valid) { bf_app_set_notice(app, "Rates not loaded", 1, now_ms); return 1; }
     if (!save_eeprom || app->rc_dirty) {
@@ -492,7 +543,14 @@ static int apply_rates(bf_app *app, int save_eeprom, int64_t now_ms) {
     return 1;
 }
 
-static int apply_pid(bf_app *app, int save_eeprom, int64_t now_ms) {
+static int apply_rates(bf_app *app, int save_eeprom, int64_t now_ms) {
+    app->msp_write_busy = 1;
+    int r = apply_rates_impl(app, save_eeprom, now_ms);
+    app->msp_write_busy = 0;
+    return r;
+}
+
+static int apply_pid_impl(bf_app *app, int save_eeprom, int64_t now_ms) {
     if (!app->connected) { bf_app_set_notice(app, "No USB FC connected", 1, now_ms); return 1; }
     if (!app->pid_edit.valid) { bf_app_set_notice(app, "PID not loaded", 1, now_ms); return 1; }
     if (!save_eeprom || app->pid_dirty) {
@@ -517,7 +575,14 @@ static int apply_pid(bf_app *app, int save_eeprom, int64_t now_ms) {
     return 1;
 }
 
-static int apply_battery(bf_app *app, int save_eeprom, int64_t now_ms) {
+static int apply_pid(bf_app *app, int save_eeprom, int64_t now_ms) {
+    app->msp_write_busy = 1;
+    int r = apply_pid_impl(app, save_eeprom, now_ms);
+    app->msp_write_busy = 0;
+    return r;
+}
+
+static int apply_battery_impl(bf_app *app, int save_eeprom, int64_t now_ms) {
     if (!app->connected) { bf_app_set_notice(app, "No USB FC connected", 1, now_ms); return 1; }
     if (!app->bat_edit.valid) { bf_app_set_notice(app, "Battery config not loaded", 1, now_ms); return 1; }
     if (!save_eeprom || app->bat_dirty) {
@@ -545,7 +610,14 @@ static int apply_battery(bf_app *app, int save_eeprom, int64_t now_ms) {
     return 1;
 }
 
-static int switch_profile(bf_app *app, int is_rate, uint8_t target_idx, int64_t now_ms) {
+static int apply_battery(bf_app *app, int save_eeprom, int64_t now_ms) {
+    app->msp_write_busy = 1;
+    int r = apply_battery_impl(app, save_eeprom, now_ms);
+    app->msp_write_busy = 0;
+    return r;
+}
+
+static int switch_profile_impl(bf_app *app, int is_rate, uint8_t target_idx, int64_t now_ms) {
     if (!app->connected) { bf_app_set_notice(app, "No USB FC connected", 1, now_ms); return 1; }
     int rc = is_rate ? msp_select_rate_profile(&app->msp, target_idx)
                      : msp_select_pid_profile(&app->msp, target_idx);
@@ -588,7 +660,14 @@ static int switch_profile(bf_app *app, int is_rate, uint8_t target_idx, int64_t 
     return 1;
 }
 
-static int execute_confirmed_action(bf_app *app, int kind, int64_t now_ms) {
+static int switch_profile(bf_app *app, int is_rate, uint8_t target_idx, int64_t now_ms) {
+    app->msp_write_busy = 1;
+    int r = switch_profile_impl(app, is_rate, target_idx, now_ms);
+    app->msp_write_busy = 0;
+    return r;
+}
+
+static int execute_confirmed_action_impl(bf_app *app, int kind, int64_t now_ms) {
     if (!app->connected) {
         bf_app_set_notice(app, "No USB FC connected", 1, now_ms);
         return 1;
@@ -615,6 +694,13 @@ static int execute_confirmed_action(bf_app *app, int kind, int64_t now_ms) {
         return 1;
     }
     return 0;
+}
+
+static int execute_confirmed_action(bf_app *app, int kind, int64_t now_ms) {
+    app->msp_write_busy = 1;
+    int r = execute_confirmed_action_impl(app, kind, now_ms);
+    app->msp_write_busy = 0;
+    return r;
 }
 
 static void adjust_editing_value(bf_app *app, int delta) {
@@ -849,7 +935,11 @@ int bf_ui_handle_key(bf_app *app, int key, int64_t now_ms) {
         return 1;
     }
     if (key == TG_UI_LEFT) {
-        if (app->tab > 0) { app->tab--; return 1; }
+        if (app->tab > 0) {
+            app->tab--;
+            if (app->tab == BF_TAB_STATUS && app->auto_refresh) app->last_poll_ms = 0;
+            return 1;
+        }
         return 0;
     }
     if (key == TG_UI_RIGHT) {
@@ -876,6 +966,16 @@ int bf_ui_handle_key(bf_app *app, int key, int64_t now_ms) {
             }
             if (row == BF_STATUS_ROW_SAVE) {
                 return apply_name(app, 1, now_ms);
+            }
+            if (row == BF_STATUS_ROW_AUTO_REFRESH) {
+                app->auto_refresh = app->auto_refresh ? 0 : 1;
+                if (app->auto_refresh) {
+                    app->last_poll_ms = 0;
+                    bf_app_set_notice(app, "Status auto-refresh: On", 0, now_ms);
+                } else {
+                    bf_app_set_notice(app, "Status auto-refresh: Off", 0, now_ms);
+                }
+                return 1;
             }
             if (app->connected) {
                 bf_app_sync_all(app, now_ms);
@@ -1345,25 +1445,34 @@ static void render_status_tab(tg_ui *ui, const bf_app *app, bf_ui_audit *audit) 
                        r.x + 24, r.y + (r.h - sh) / 2, np.x - r.x - 40, r, "Pilot / Craft Name", C_TEXT);
     }
 
-    /* Rows 1 & 2: Side-by-side Save Name & Refresh Telemetry buttons */
+    /* Rows 1, 2 & 3: Side-by-side Save Name, Auto-refresh toggle & manual Refresh buttons */
     int ay = ny + 76;
-    int bw_act = (IW - 16) / 2;
-    const struct { int idx; const char *label; const char *tag; int need_write; } sacts[2] = {
-        { BF_STATUS_ROW_SAVE,    "Save Name (EEPROM)",                          "SAVE", 1 },
-        { BF_STATUS_ROW_REFRESH, app->connected ? "Refresh Telemetry" : "Probe USB FC Now", "OK", 0 },
+    int bgap = 14;
+    int bw_act = (IW - 2 * bgap) / 3;
+    const struct { int idx; const char *label; const char *tag; int kind; } sacts[3] = {
+        { BF_STATUS_ROW_SAVE,         "Save Name",                                     "SAVE", 1 },
+        { BF_STATUS_ROW_AUTO_REFRESH, "Auto-refresh",                                  app->auto_refresh ? "ON" : "OFF", 2 },
+        { BF_STATUS_ROW_REFRESH,      app->connected ? "Refresh" : "Probe USB FC",     "OK",   0 },
     };
-    for (int j = 0; j < 2; j++) {
-        rect_t r = { IX + j * (bw_act + 16), ay, bw_act, 60 };
+    for (int j = 0; j < 3; j++) {
+        int bx = IX + j * (bw_act + bgap);
+        int bw = (j == 2) ? (IX + IW - bx) : bw_act;
+        rect_t r = { bx, ay, bw, 60 };
         int sel = (app->sel[BF_TAB_STATUS] == sacts[j].idx);
         draw_row_shell(ui, r, sel, 0, 0);
         if (j == 0 && app->name_dirty && !sel) tg_ui_outline(ui, r.x, r.y, r.w, r.h, 14, 2, C_AMBER);
-        int enabled = !sacts[j].need_write || (app->connected && app->name_valid && !app->status.armed);
+        int enabled = (sacts[j].kind != 1) || (app->connected && app->name_valid && !app->status.armed);
         uint32_t fg = enabled ? C_TEXT : C_MUTED;
-        uint32_t tc = enabled ? (sel ? C_ACCENT : C_MUTED) : C_MUTED;
+        uint32_t tc;
+        if (sacts[j].kind == 2) {
+            tc = app->auto_refresh ? C_OK_GREEN : C_MUTED;
+        } else {
+            tc = enabled ? (sel ? C_ACCENT : C_MUTED) : C_MUTED;
+        }
         draw_text_left(ui, audit, 0, sel ? TG_FONT_STRONG : TG_FONT_BODY,
-                       r.x + 24, r.y + (r.h - sh) / 2, r.w - 150, r, sacts[j].label, fg);
-        draw_text_right(ui, audit, 0, TG_FONT_STRONG, r.x + r.w - 24, r.y + (r.h - sh) / 2,
-                        110, r, sacts[j].tag, tc);
+                       r.x + 20, r.y + (r.h - sh) / 2, r.w - 116, r, sacts[j].label, fg);
+        draw_text_right(ui, audit, 0, TG_FONT_STRONG, r.x + r.w - 20, r.y + (r.h - sh) / 2,
+                        88, r, sacts[j].tag, tc);
     }
 }
 

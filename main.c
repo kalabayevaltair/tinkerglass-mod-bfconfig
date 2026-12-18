@@ -16,7 +16,7 @@
 #include "tgc.h"
 #include "ui.h"
 
-#define LOOP_WAIT_MS 200
+#define LOOP_WAIT_MS 50
 
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
@@ -39,7 +39,10 @@ int main(void) {
         if (dirty) {
             bf_ui_render(ui, &app, NULL);
             if (tg_ui_present(ui) != 0) {
-                tgc_log('W', "bfconfig", "tg_ui_present failed");
+                if (!app.popup_hidden) tgc_log('W', "bfconfig", "tg_ui_present failed");
+                app.popup_hidden = 1;
+            } else {
+                app.popup_hidden = 0;
             }
             dirty = 0;
         }
@@ -54,8 +57,9 @@ int main(void) {
         now = tgc_mono_ms();
         if (key != TG_UI_NONE) {
             if (bf_ui_handle_key(&app, key, now)) dirty = 1;
+        } else if (!app.quit && bf_app_poll(&app, now)) {
+            dirty = 1;
         }
-        if (!app.quit && bf_app_poll(&app, now)) dirty = 1;
     }
 
     bf_app_shutdown(&app);

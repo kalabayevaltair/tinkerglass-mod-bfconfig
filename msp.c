@@ -736,6 +736,15 @@ int msp_conn_is_open(const msp_conn *c) {
     return c && c->fd >= 0;
 }
 
+int msp_conn_check_alive(const msp_conn *c) {
+    if (!c || c->fd < 0) return 0;
+    struct pollfd pfd = { .fd = c->fd, .events = 0, .revents = 0 };
+    int r = poll(&pfd, 1, 0);
+    if (r < 0) return errno == EINTR ? 1 : 0;
+    if (r > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))) return 0;
+    return 1;
+}
+
 int msp_conn_attach_fd(msp_conn *c, int fd, const char *label) {
     if (!c || fd < 0) return MSP_ERR_ARGS;
     signal(SIGPIPE, SIG_IGN);

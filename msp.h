@@ -277,6 +277,8 @@ int msp_conn_open_auto(msp_conn *c);
 int msp_conn_attach_fd(msp_conn *c, int fd, const char *label);
 void msp_conn_close(msp_conn *c);
 int msp_conn_is_open(const msp_conn *c);
+/* Zero-traffic non-blocking POLLHUP/POLLERR check on the open serial fd. 1 = alive, 0 = dead/closed. */
+int msp_conn_check_alive(const msp_conn *c);
 
 /* Low-level request/response. Write commands automatically enforce the armed safety barrier. */
 int msp_request(msp_conn *c, uint8_t cmd, const uint8_t *tx, uint8_t tx_len,

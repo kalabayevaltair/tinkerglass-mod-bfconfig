@@ -148,7 +148,7 @@ test("mod.json satisfies schema 3 manifest validation", () => {
   assert.equal(m.schema, 3);
   assert.equal(m.id, "bfconfig");
   assert.equal(m.name, "BF Configurator");
-  assert.equal(m.version, "0.2.0");
+  assert.equal(m.version, "0.2.1");
   assert.deepEqual(m.authors, ["kalabayevaltair"]);
   assert.equal(m.links?.source, "https://github.com/kalabayevaltair/tinkerglass-mod-bfconfig");
   assert.ok(m.capabilities && m.capabilities.length >= 2);
