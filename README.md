@@ -11,23 +11,23 @@ Runs as a lightweight standalone C binary using `tg_ui` (popup card over `core.d
 
 | Status (Connected) | Armed Write-Lock Interlock |
 |---|---|
-| ![Status Connected](screenshots/01-status-connected.png) | ![Status Armed](screenshots/02-status-armed.png) |
+| ![Status Connected](docs/screenshots/01-status-connected.png) | ![Status Armed](docs/screenshots/02-status-armed.png) |
 
 | VTX Editing | Rates & Rate Profile (1–3) |
 |---|---|
-| ![VTX Editing](screenshots/03-vtx-editing.png) | ![Rates](screenshots/04-rates.png) |
+| ![VTX Editing](docs/screenshots/03-vtx-editing.png) | ![Rates](docs/screenshots/04-rates.png) |
 
 | PID & PID Profile (1–3) | Battery Config |
 |---|---|
-| ![PID](screenshots/05-pid.png) | ![Battery Config](screenshots/09-battery.png) |
+| ![PID](docs/screenshots/05-pid.png) | ![Battery Config](docs/screenshots/09-battery.png) |
 
 | Pilot / Craft Name Editor | Actions |
 |---|---|
-| ![Name Editor](screenshots/08-edit-name.png) | ![Actions](screenshots/06-actions.png) |
+| ![Name Editor](docs/screenshots/08-edit-name.png) | ![Actions](docs/screenshots/06-actions.png) |
 
 | Calibrate Acc Confirmation | DFU Confirmation |
 |---|---|
-| ![Calibrate Acc](screenshots/10-confirm-acc.png) | ![DFU Confirmation](screenshots/07-confirm-dfu.png) |
+| ![Calibrate Acc](docs/screenshots/10-confirm-acc.png) | ![DFU Confirmation](docs/screenshots/07-confirm-dfu.png) |
 
 ## Features (`v0.2.1`)
 
