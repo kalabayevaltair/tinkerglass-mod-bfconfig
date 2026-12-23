@@ -26,16 +26,16 @@
     "renders a popup UI through core.display and takes the 5-way joystick and Back button while open"
   ],
   "images": [
-    "screenshots/01-status-connected.png",
-    "screenshots/02-status-armed.png",
-    "screenshots/08-edit-name.png",
-    "screenshots/03-vtx-editing.png",
-    "screenshots/04-rates.png",
-    "screenshots/05-pid.png",
-    "screenshots/09-battery.png",
-    "screenshots/06-actions.png",
-    "screenshots/10-confirm-acc.png",
-    "screenshots/07-confirm-dfu.png"
+    "docs/screenshots/01-status-connected.png",
+    "docs/screenshots/02-status-armed.png",
+    "docs/screenshots/08-edit-name.png",
+    "docs/screenshots/03-vtx-editing.png",
+    "docs/screenshots/04-rates.png",
+    "docs/screenshots/05-pid.png",
+    "docs/screenshots/09-battery.png",
+    "docs/screenshots/06-actions.png",
+    "docs/screenshots/10-confirm-acc.png",
+    "docs/screenshots/07-confirm-dfu.png"
   ],
   "build": {
     "bins": {
